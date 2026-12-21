@@ -449,7 +449,7 @@ public class BDBEnvironment {
                 tried++;
                 if (tried == RETRY_TIME) {
                     LOG.error("bdb environment failure exception.", e);
-                    System.exit(-1);
+                    Env.exitOnReplayFailure("BDBEnvironment replay failure");
                 }
                 LOG.warn("bdb environment failure exception. will retry", e);
                 try {

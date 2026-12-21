@@ -88,7 +88,7 @@ public class BDBJournalCursor implements JournalCursor {
         if (dbName == null) {
             if (exitIfNotFound) {
                 LOG.error("Can not find the key:{}, fail to get journal cursor. will exit.", fromKey);
-                System.exit(-1);
+                Env.exitOnReplayFailure("BDBJournalCursor replay failure");
             } else {
                 throw new Exception("Can not find the key:" + fromKey + ", fail to get journal cursor.");
             }
@@ -128,7 +128,7 @@ public class BDBJournalCursor implements JournalCursor {
                         entity.setDataSize(retData.length);
                     } catch (Exception e) {
                         LOG.error("fail to read journal entity key={}, will exit", currentKey, e);
-                        System.exit(-1);
+                        Env.exitOnReplayFailure("BDBJournalCursor replay failure");
                     }
                     currentKey++;
                     return Pair.of(key, entity);
@@ -154,7 +154,7 @@ public class BDBJournalCursor implements JournalCursor {
                             "Failed to find key " + currentKey + " in database " + database.getDatabaseName());
                 } else {
                     LOG.error("fail to get journal {}, status: {}, will exit", currentKey, operationStatus);
-                    System.exit(-1);
+                    Env.exitOnReplayFailure("BDBJournalCursor replay failure");
                 }
             }
         } catch (Exception e) {

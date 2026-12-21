@@ -68,6 +68,15 @@ public class BDBHA implements HAProtocol {
         this.nodeName = nodeName;
     }
 
+    // Followers do not set Env.epoch. Read the same replicated record count used by fencing().
+    public boolean matchesCheckpointTerm(long epoch, String leader) {
+        ReplicatedEnvironment.State state = environment.getReplicatedEnvironment().getState();
+        return epoch > 0 && (nodeName.equals(leader) ? state.isMaster() : state.isReplica())
+                && environment.getEpochDB().count() == epoch
+                && leader.equals(((BDBStateChangeListener) environment.getReplicatedEnvironment()
+                        .getStateChangeListener()).getMasterName());
+    }
+
     @Override
     public boolean fencing() {
         Database epochDb = environment.getEpochDB();

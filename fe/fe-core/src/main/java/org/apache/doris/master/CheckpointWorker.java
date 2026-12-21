@@ -1,0 +1,196 @@
+// Licensed to the Apache Software Foundation (ASF) under one
+// or more contributor license agreements.  See the NOTICE file
+// distributed with this work for additional information
+// regarding copyright ownership.  The ASF licenses this file
+// to you under the Apache License, Version 2.0 (the
+// "License"); you may not use this file except in compliance
+// with the License.  You may obtain a copy of the License at
+//
+//   http://www.apache.org/licenses/LICENSE-2.0
+//
+// Unless required by applicable law or agreed to in writing,
+// software distributed under the License is distributed on an
+// "AS IS" BASIS, WITHOUT WARRANTIES OR CONDITIONS OF ANY
+// KIND, either express or implied.  See the License for the
+// specific language governing permissions and limitations
+// under the License.
+
+package org.apache.doris.master;
+
+import org.apache.doris.catalog.Env;
+import org.apache.doris.common.Config;
+import org.apache.doris.common.FeConstants;
+import org.apache.doris.common.util.MasterDaemon;
+import org.apache.doris.meta.MetaContext;
+import org.apache.doris.persist.EditLog;
+import org.apache.doris.persist.Storage;
+import org.apache.doris.persist.meta.MetaHeader;
+import org.apache.doris.qe.VariableMgr;
+
+import org.apache.commons.codec.digest.DigestUtils;
+import org.apache.commons.io.FileUtils;
+import org.apache.commons.io.IOUtils;
+
+import java.io.DataInputStream;
+import java.io.IOException;
+import java.io.InputStream;
+import java.nio.file.Files;
+import java.nio.file.Path;
+import java.nio.file.Paths;
+import java.util.concurrent.CompletableFuture;
+import java.util.concurrent.TimeUnit;
+
+import static org.apache.doris.master.CheckpointTask.require;
+
+/** One permanent checkpoint thread per FE. No publication or journal deletion on this thread. */
+public final class CheckpointWorker extends MasterDaemon {
+    private CheckpointTask active;
+    private CompletableFuture<Image> result;
+    private long epoch;
+    private long sequence;
+
+    public CheckpointWorker() {
+        super("checkpointWorker", 100);
+        MetaContext context = new MetaContext();
+        context.setMetaVersion(FeConstants.meta_version);
+        setMetaContext(context);
+    }
+
+    static final class Image implements AutoCloseable {
+        final Path path;
+        final String digest;
+
+        Image(Path path) throws IOException {
+            this.path = path;
+            try (InputStream in = Files.newInputStream(path)) {
+                digest = DigestUtils.sha256Hex(in);
+            }
+        }
+
+        @Override
+        public void close() throws IOException {
+            FileUtils.deleteDirectory(path.getParent().toFile());
+        }
+    }
+
+    Image submit(CheckpointTask task) throws Exception {
+        task.check(false);
+        CompletableFuture<Image> future = new CompletableFuture<>();
+        synchronized (this) {
+            require(active == null, "busy checkpoint worker");
+            require(task.epoch > epoch || (task.epoch == epoch && task.sequence > sequence), "duplicate task");
+            epoch = task.epoch;
+            sequence = task.sequence;
+            active = task;
+            result = future;
+        }
+        try {
+            return future.get(task.remaining(), TimeUnit.MILLISECONDS);
+        } catch (Exception e) {
+            // Ownership may have passed to the future just as the caller timed out.
+            if (!future.cancel(false) && !future.isCompletedExceptionally()) {
+                future.join().close();
+            }
+            throw e;
+        }
+    }
+
+    @Override
+    protected void runAfterCatalogReady() {
+        CheckpointTask task;
+        CompletableFuture<Image> future;
+        synchronized (this) {
+            task = active;
+            future = result;
+        }
+        if (task == null) {
+            return;
+        }
+        try {
+            Image image = generate(task);
+            if (!future.complete(image)) {
+                image.close();
+            }
+        } catch (Throwable e) {
+            future.completeExceptionally(e);
+        } finally {
+            synchronized (this) {
+                active = null;
+                result = null;
+            }
+        }
+    }
+
+    static void resources(Path dir) throws IOException {
+        Runtime jvm = Runtime.getRuntime();
+        long used = jvm.totalMemory() - jvm.freeMemory();
+        require(used * 100 / jvm.maxMemory() < Config.metadata_checkpoint_memory_threshold, "heap pressure");
+        require(Files.getFileStore(dir).getUsableSpace() > Config.checkpoint_offload_min_free_mb * 1048576L,
+                "disk pressure");
+    }
+
+    private Image generate(CheckpointTask task) throws Exception {
+        Env serving = Env.getServingEnv();
+        require(Env.isOffloadReplay(), "wrong checkpoint thread");
+        task.check(false);
+        Path dir = Paths.get(serving.getImageDir());
+        resources(dir);
+        EditLog log = serving.getEditLog();
+        long min = log.getMinJournalId();
+        require(min > 0 && min <= task.base + 1 && log.getFinalizedJournalId() >= task.target
+                && (serving.isMaster() || serving.getReplayedJournalId() >= task.target), "journal unavailable");
+        Path stage = Files.createTempDirectory(dir, "offload-");
+        Path image = stage.resolve("image." + task.target);
+        try {
+            try {
+                VariableMgr.createDefaultSessionVariableForCkpt();
+                Env copy = Env.getCurrentEnv();
+                require(copy != serving, "serving env selected");
+                copy.setEditLog(log);
+                copy.loadImage(dir.toString());
+                require(copy.getReplayedJournalId() == task.base, "image base changed");
+                long pos = task.base;
+                while (pos < task.target) {
+                    task.check(false);
+                    resources(dir);
+                    pos += Math.min(4096, task.target - pos);
+                    copy.replayJournal(pos);
+                    require(copy.getReplayedJournalId() == pos, "incomplete replay");
+                }
+                copy.postProcessAfterMetadataReplayed(false);
+                task.check(false);
+                resources(dir);
+                copy.saveImage(image.toFile(), task.target);
+            } finally {
+                release();
+            }
+            resources(dir);
+            Files.copy(dir.resolve(Storage.VERSION_FILE), stage.resolve(Storage.VERSION_FILE));
+            try (DataInputStream in = new DataInputStream(Files.newInputStream(image))) {
+                IOUtils.skipFully(in, MetaHeader.read(image.toFile()).getEnd());
+                require(in.readInt() == FeConstants.meta_version && in.readLong() == task.target, "invalid header");
+            }
+            try {
+                VariableMgr.createDefaultSessionVariableForCkpt();
+                Env verify = Env.getCurrentEnv();
+                require(verify != serving, "serving env selected");
+                verify.loadImage(stage.toString());
+                require(verify.getReplayedJournalId() == task.target, "invalid image");
+            } finally {
+                release();
+            }
+            Image verified = new Image(image);
+            task.check(false);
+            return verified;
+        } catch (Throwable e) {
+            FileUtils.deleteDirectory(stage.toFile());
+            throw e;
+        }
+    }
+
+    private void release() {
+        Env.destroyCheckpoint();
+        VariableMgr.destroyDefaultSessionVariableForCkpt();
+        MetaContext.get().setMetaVersion(FeConstants.meta_version);
+    }
+}

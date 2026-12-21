@@ -29,6 +29,11 @@ import org.apache.logging.log4j.Logger;
 public class BDBStateChangeListener implements StateChangeListener {
     public static final Logger LOG = LogManager.getLogger(BDBStateChangeListener.class);
     private final boolean isElectable;
+    private volatile String masterName;
+
+    String getMasterName() {
+        return masterName;
+    }
 
     public BDBStateChangeListener(boolean isElectable) {
         this.isElectable = isElectable;
@@ -36,6 +41,7 @@ public class BDBStateChangeListener implements StateChangeListener {
 
     @Override
     public synchronized void stateChange(StateChangeEvent sce) throws RuntimeException {
+        masterName = sce.getState().isActive() ? sce.getMasterNodeName() : null;
         FrontendNodeType newType = null;
         switch (sce.getState()) {
             case MASTER: {

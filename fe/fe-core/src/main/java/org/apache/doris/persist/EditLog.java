@@ -610,7 +610,7 @@ public class EditLog {
                     env.replayDropFrontend(fe);
                     if (fe.getNodeName().equals(Env.getCurrentEnv().getNodeName())) {
                         LOG.warn("current fe {} is removed. will exit", fe);
-                        System.exit(-1);
+                        Env.exitOnReplayFailure("EditLog replay failure");
                     }
                     break;
                 }
@@ -681,7 +681,7 @@ public class EditLog {
                         LOG.error("meta data version is out of date, image: {}. meta: {}."
                                         + "please update FeConstants.meta_version and restart.", version,
                                 FeConstants.meta_version);
-                        System.exit(-1);
+                        Env.exitOnReplayFailure("EditLog replay failure");
                     }
                     MetaContext.get().setMetaVersion(version);
                     break;
@@ -1490,7 +1490,7 @@ public class EditLog {
             }
             if (!skip) {
                 LOG.error("replay Operation Type {}, log id: {}", opCode, logId, e);
-                System.exit(-1);
+                Env.exitOnReplayFailure("EditLog replay failure");
             } else {
                 LOG.warn("Skip replay Operation Type {} due to exception, log id: {}", opCode, logId, e);
             }

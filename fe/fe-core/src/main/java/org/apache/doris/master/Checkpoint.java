@@ -106,6 +106,10 @@ public class Checkpoint extends MasterDaemon {
             LOG.info("Http server is not ready.");
             return;
         }
+        if (Env.getServingEnv().getCheckpointWorker() != null) {
+            // Never build an image on the controller thread.
+            return;
+        }
         long imageVersion = 0;
         long checkPointVersion = 0;
         Storage storage = null;

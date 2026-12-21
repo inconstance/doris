@@ -3279,6 +3279,20 @@ public class Config extends ConfigBase {
     @ConfField(mutable = true, masterOnly = true)
     public static boolean enable_checkpoint = true;
 
+    // All FE nodes must opt in at startup. Cloud keeps the original checkpoint path.
+    @ConfField
+    public static boolean enable_checkpoint_offload = false;
+
+    // Maximum number of entries per published image, zero means unlimited.
+    @ConfField
+    public static long checkpoint_offload_max_entries = 0;
+
+    @ConfField
+    public static int checkpoint_offload_timeout_seconds = 600;
+
+    @ConfField
+    public static int checkpoint_offload_min_free_mb = 512;
+
     @ConfField(description = {
         "存放 hadoop conf 配置文件的默认目录。",
         "The default directory for storing hadoop conf configuration files."})

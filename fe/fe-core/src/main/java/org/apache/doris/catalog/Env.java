@@ -148,6 +148,7 @@ import org.apache.doris.load.routineload.RoutineLoadManager;
 import org.apache.doris.load.routineload.RoutineLoadScheduler;
 import org.apache.doris.load.routineload.RoutineLoadTaskScheduler;
 import org.apache.doris.master.Checkpoint;
+import org.apache.doris.master.CheckpointWorker;
 import org.apache.doris.master.MetaHelper;
 import org.apache.doris.master.PartitionInfoCollector;
 import org.apache.doris.meta.MetaContext;
@@ -441,8 +442,34 @@ public class Env {
     protected AtomicLong replayedJournalId;
 
     private static Env CHECKPOINT = null;
-    private static long checkpointThreadId = -1;
+    private static volatile long checkpointThreadId = -1;
     private Checkpoint checkpointer;
+    private volatile CheckpointWorker checkpointWorker;
+
+    public CheckpointWorker getCheckpointWorker() {
+        return checkpointWorker;
+    }
+
+    private synchronized void startCheckpointWorker() {
+        if (checkpointWorker == null && Config.enable_checkpoint_offload && Config.isNotCloudMode()) {
+            CheckpointWorker worker = new CheckpointWorker();
+            checkpointThreadId = worker.getId();
+            worker.start();
+            checkpointWorker = worker;
+            LOG.info("Started checkpoint worker {}", checkpointThreadId);
+        }
+    }
+
+    public static boolean isOffloadReplay() {
+        return isCheckpointThread() && getServingEnv().checkpointWorker != null;
+    }
+
+    public static void exitOnReplayFailure(String reason) {
+        if (isOffloadReplay()) {
+            throw new IllegalStateException(reason);
+        }
+        System.exit(-1);
+    }
     protected List<HostInfo> helperNodes = Lists.newArrayList();
     protected HostInfo selfNode = null;
 
@@ -1912,10 +1939,10 @@ public class Env {
         // start checkpoint thread
         checkpointer = new Checkpoint(editLog);
         checkpointer.setMetaContext(metaContext);
-        // set "checkpointThreadId" before the checkpoint thread start, because the thread
-        // need to check the "checkpointThreadId" when running.
-        checkpointThreadId = checkpointer.getId();
-
+        startCheckpointWorker();
+        if (checkpointWorker == null) {
+            checkpointThreadId = checkpointer.getId();
+        }
         checkpointer.start();
         LOG.info("checkpointer thread started. thread id is {}", checkpointThreadId);
 
@@ -2010,6 +2037,7 @@ public class Env {
 
     // start threads that should run on all FE
     protected void startNonMasterDaemonThreads() {
+        startCheckpointWorker();
         // start load manager thread
         tokenManager.start();
         loadManager.start();
@@ -3206,6 +3234,9 @@ public class Env {
             }
             Long logId = kv.first;
             JournalEntity entity = kv.second;
+            if (isOffloadReplay() && (entity == null || logId == null || logId != replayedJournalId.get() + 1)) {
+                throw new IllegalStateException("Missing or non-contiguous checkpoint journal " + logId);
+            }
             if (entity == null) {
                 if (logId != null && forceSkipJournalIds.contains(String.valueOf(logId))) {
                     replayedJournalId.incrementAndGet();
@@ -4991,7 +5022,7 @@ public class Env {
                      * This will cause UNDEFINED behavior, so it is better to exit and fix it manually.
                      */
                     System.err.println("Try to add an already exist FE with different role" + fe.getRole());
-                    System.exit(-1);
+                    exitOnReplayFailure("Conflicting frontend role");
                 }
                 return;
             }
