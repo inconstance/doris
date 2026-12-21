@@ -149,6 +149,9 @@ public class MetaService extends RestBaseController {
     @RequestMapping(path = "/put", method = RequestMethod.GET)
     public Object put(HttpServletRequest request, HttpServletResponse response) throws DdlException {
         checkFromValidFe(request);
+        if (Env.getServingEnv().getCheckpointWorker() != null) {
+            return ResponseEntityBuilder.badRequest("Checkpoint offload requires a signed image transfer");
+        }
 
         String clientHost = request.getHeader(Env.CLIENT_NODE_HOST_KEY);
         String clientPort = request.getHeader(Env.CLIENT_NODE_PORT_KEY);

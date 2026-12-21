@@ -81,14 +81,23 @@ public final class CheckpointWorker extends MasterDaemon {
         }
     }
 
+    public synchronized boolean isIdle() {
+        return active == null;
+    }
+
+    // A peer must not acknowledge a new image while an earlier reader can still need old journals.
+    synchronized void reserve(CheckpointTask task) throws IOException {
+        require(active == null, "busy checkpoint worker");
+        require(task.epoch > epoch || (task.epoch == epoch && task.sequence > sequence), "duplicate task");
+        epoch = task.epoch;
+        sequence = task.sequence;
+    }
+
     Image submit(CheckpointTask task) throws Exception {
         task.check(false);
         CompletableFuture<Image> future = new CompletableFuture<>();
         synchronized (this) {
-            require(active == null, "busy checkpoint worker");
-            require(task.epoch > epoch || (task.epoch == epoch && task.sequence > sequence), "duplicate task");
-            epoch = task.epoch;
-            sequence = task.sequence;
+            reserve(task);
             active = task;
             result = future;
         }
@@ -118,6 +127,9 @@ public final class CheckpointWorker extends MasterDaemon {
             return;
         }
         try {
+            if (future.isCancelled()) {
+                return;
+            }
             Image image = generate(task);
             if (!future.complete(image)) {
                 image.close();
@@ -167,6 +179,7 @@ public final class CheckpointWorker extends MasterDaemon {
                 require(copy.getReplayedJournalId() == task.base, "image base changed");
 
                 while (pos < task.target) {
+                    require(!result.isCancelled(), "cancelled checkpoint");
                     task.check(false);
                     resources(dir);
                     pos += Math.min(1024, task.target - pos);
@@ -194,6 +207,7 @@ public final class CheckpointWorker extends MasterDaemon {
                 IOUtils.skipFully(in, MetaHeader.read(image.toFile()).getEnd());
                 require(in.readInt() == FeConstants.meta_version && in.readLong() == pos, "invalid header");
             }
+            task.check(false);
             try {
                 VariableMgr.createDefaultSessionVariableForCkpt();
                 Env verify = Env.getCurrentEnv();

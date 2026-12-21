@@ -744,17 +744,15 @@ public class BDBJEJournal implements Journal { // CHECKSTYLE IGNORE THIS LINE: B
                  * valid log
                  * from helper nodes.
                  *
-                 * The checkpoint thread will only run on Master FE. And Master FE should not
-                 * encounter
-                 * these exception. So if it happens, throw exception out.
+                 * Checkpoint reads on any FE must fail the task without resetting the serving environment.
                  */
-                if (!Env.isCheckpointThread()) {
+                if (!Env.isCheckpointOperation()) {
                     reSetupBdbEnvironment(insufficientLogEx);
                 } else {
                     throw insufficientLogEx;
                 }
             } catch (RollbackException rollbackEx) {
-                if (!Env.isCheckpointThread()) {
+                if (!Env.isCheckpointOperation()) {
                     // Because Doris FE can not rollback its edit log, so it should restart and replay the new master's
                     // edit log.
                     if (rollbackEx.getEarliestTransactionId() != 0) {

@@ -26,6 +26,7 @@ import org.apache.doris.persist.MetaCleaner;
 import org.apache.doris.persist.Storage;
 import org.apache.doris.system.Frontend;
 
+import com.google.common.util.concurrent.RateLimiter;
 import jakarta.servlet.http.HttpServletRequest;
 import jakarta.servlet.http.HttpServletResponse;
 import org.apache.commons.codec.digest.DigestUtils;
@@ -62,7 +63,7 @@ public final class CheckpointTransfer {
             CheckpointTask task = CheckpointTask.parse(wire);
             task.check(false);
             CheckpointWorker.resources(Paths.get(env.getImageDir()));
-            require(env.getReplayedJournalId() >= task.target
+            require(env.getCheckpointWorker().isIdle() && env.getReplayedJournalId() >= task.target
                     && new Storage(env.getImageDir()).getLatestImageSeq() == task.base, "worker is behind");
             String heap = Integer.toString(CheckpointWorker.heapPercent());
             response.setHeader("X-Doris-Heap", heap);
@@ -77,6 +78,7 @@ public final class CheckpointTransfer {
         CheckpointTask task = CheckpointTask.parse(wire);
         task.check(false);
         if (push) {
+            env.getCheckpointWorker().reserve(task);
             install(task, request.getInputStream(), size, digest, false);
             new MetaCleaner(env.getImageDir()).clean();
             String replay = Long.toString(env.getReplayedJournalId());
@@ -153,8 +155,8 @@ public final class CheckpointTransfer {
             CheckpointTask completed = task.completed(actual);
             long size = c.getContentLengthLong();
             String digest = c.getHeaderField(SHA);
-            CheckpointTask.authenticate(env.getToken(), "result/" + task.wire() + "/" + actual + "/" + size + "/" + digest,
-                    c.getHeaderField(MAC));
+            String result = "result/" + task.wire() + "/" + actual + "/" + size + "/" + digest;
+            CheckpointTask.authenticate(env.getToken(), result, c.getHeaderField(MAC));
             try (InputStream in = c.getInputStream()) {
                 install(completed, in, size, digest, true);
             }
@@ -180,6 +182,7 @@ public final class CheckpointTransfer {
             String replay = c.getHeaderField(REPLAY);
             CheckpointTask.authenticate(Env.getServingEnv().getToken(), "ack/" + message + "/" + replay,
                     c.getHeaderField(MAC));
+            task.check(true);
             return Long.parseLong(replay);
         } finally {
             c.disconnect();
@@ -190,12 +193,17 @@ public final class CheckpointTransfer {
         require(size > 0 && size < Files.getFileStore(file).getUsableSpace()
                 - Config.checkpoint_offload_min_free_mb * 1048576L, "invalid size or insufficient space");
         byte[] buffer = new byte[65536];
+        int limit = Config.checkpoint_offload_transfer_mb_per_second;
+        RateLimiter limiter = limit > 0 ? RateLimiter.create(limit * 1048576.0) : null;
         try (OutputStream out = Files.newOutputStream(file)) {
             long remaining = size;
             while (remaining > 0) {
                 task.remaining();
                 int n = in.read(buffer, 0, (int) Math.min(remaining, buffer.length));
                 require(n > 0, "truncated checkpoint");
+                if (limiter != null) {
+                    limiter.acquire(n);
+                }
                 out.write(buffer, 0, n);
                 remaining -= n;
             }

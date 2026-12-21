@@ -3297,6 +3297,10 @@ public class Config extends ConfigBase {
     @ConfField
     public static int checkpoint_offload_stop_heap_percent = 55;
 
+    // Per inbound image stream. Zero disables throttling.
+    @ConfField
+    public static int checkpoint_offload_transfer_mb_per_second = 0;
+
     @ConfField(description = {
         "存放 hadoop conf 配置文件的默认目录。",
         "The default directory for storing hadoop conf configuration files."})

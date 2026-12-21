@@ -452,7 +452,8 @@ public class Env {
             throw new IOException("Cannot lock frontend membership");
         }
         try {
-            if (!isMaster() || term != epoch || !((BDBHA) haProtocol).matchesCheckpointTerm(term, nodeName)
+            if (!checkpointWorker.isIdle() || !isMaster() || term != epoch
+                    || !((BDBHA) haProtocol).matchesCheckpointTerm(term, nodeName)
                     || members.size() != frontends.size()
                     || members.stream().anyMatch(fe -> frontends.get(fe.getNodeName()) != fe)) {
                 throw new IOException("Checkpoint membership or term changed");
@@ -479,12 +480,16 @@ public class Env {
         }
     }
 
+    public static boolean isCheckpointOperation() {
+        return isCheckpointThread() || Thread.currentThread() == getServingEnv().checkpointer;
+    }
+
     public static boolean isOffloadReplay() {
         return isCheckpointThread() && getServingEnv().checkpointWorker != null;
     }
 
     public static void exitOnReplayFailure(String reason) {
-        if (isOffloadReplay()) {
+        if (isCheckpointOperation() && getServingEnv().checkpointWorker != null) {
             throw new IllegalStateException(reason);
         }
         System.exit(-1);

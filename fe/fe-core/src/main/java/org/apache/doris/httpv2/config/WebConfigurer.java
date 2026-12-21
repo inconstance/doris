@@ -42,7 +42,8 @@ public class WebConfigurer implements WebMvcConfigurer {
         registry.addInterceptor(new AuthInterceptor())
                 .addPathPatterns("/rest/v1/**")
                 .excludePathPatterns("/", "/api/**", "/rest/v1/login", "/rest/v1/logout", "/static/**", "/metrics")
-                .excludePathPatterns("/image", "/info", "/version", "/put", "/journal_id", "/checkpoint", "/role", "/check", "/dump");
+                .excludePathPatterns("/image", "/info", "/version", "/put", "/journal_id", "/checkpoint",
+                        "/role", "/check", "/dump");
     }
 
     @Override
