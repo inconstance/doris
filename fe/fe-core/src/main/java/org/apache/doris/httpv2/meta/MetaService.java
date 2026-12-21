@@ -24,6 +24,7 @@ import org.apache.doris.common.util.NetUtils;
 import org.apache.doris.ha.FrontendNodeType;
 import org.apache.doris.httpv2.entity.ResponseEntityBuilder;
 import org.apache.doris.httpv2.rest.RestBaseController;
+import org.apache.doris.master.CheckpointTransfer;
 import org.apache.doris.master.MetaHelper;
 import org.apache.doris.persist.MetaCleaner;
 import org.apache.doris.persist.Storage;
@@ -79,6 +80,20 @@ public class MetaService extends RestBaseController {
         if (!isFromValidFe(clientHost, clientPort)) {
             throw new InvalidClientException("invalid client host: " + clientHost + ":" + clientPort
                 + ", request from " + request.getRemoteHost());
+        }
+    }
+
+    @RequestMapping(path = "/checkpoint", method = {RequestMethod.POST, RequestMethod.PUT})
+    public void checkpoint(HttpServletRequest request, HttpServletResponse response) throws IOException {
+        checkFromValidFe(request);
+        try {
+            CheckpointTransfer.serve(request, response);
+        } catch (Exception e) {
+            LOG.warn("Checkpoint request failed", e);
+            if (!response.isCommitted()) {
+                response.reset();
+                response.sendError(409);
+            }
         }
     }
 

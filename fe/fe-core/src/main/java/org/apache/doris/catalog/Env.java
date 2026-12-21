@@ -446,6 +446,25 @@ public class Env {
     private Checkpoint checkpointer;
     private volatile CheckpointWorker checkpointWorker;
 
+    // Serialize the final membership check with add/drop/modify frontend. No network calls under this lock.
+    public void cleanCheckpointJournals(List<Frontend> members, long term, long watermark) throws IOException {
+        if (!tryLock(false)) {
+            throw new IOException("Cannot lock frontend membership");
+        }
+        try {
+            if (!isMaster() || term != epoch || !((BDBHA) haProtocol).matchesCheckpointTerm(term, nodeName)
+                    || members.size() != frontends.size()
+                    || members.stream().anyMatch(fe -> frontends.get(fe.getNodeName()) != fe)) {
+                throw new IOException("Checkpoint membership or term changed");
+            }
+            if (watermark > 0) {
+                editLog.deleteJournals(watermark + 1);
+            }
+        } finally {
+            unlock();
+        }
+    }
+
     public CheckpointWorker getCheckpointWorker() {
         return checkpointWorker;
     }

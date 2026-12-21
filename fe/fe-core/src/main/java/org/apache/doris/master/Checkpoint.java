@@ -65,6 +65,7 @@ public class Checkpoint extends MasterDaemon {
     private static final int CONNECT_TIMEOUT_SECOND = 1;
     private static final int READ_TIMEOUT_SECOND = 1;
 
+    private final CheckpointController controller = new CheckpointController();
     private Env env;
     private String imageDir;
     private EditLog editLog;
@@ -107,7 +108,11 @@ public class Checkpoint extends MasterDaemon {
             return;
         }
         if (Env.getServingEnv().getCheckpointWorker() != null) {
-            // Never build an image on the controller thread.
+            try {
+                controller.run(lock);
+            } catch (Exception e) {
+                throw new CheckpointException("Checkpoint offload failed", e);
+            }
             return;
         }
         long imageVersion = 0;
