@@ -20,7 +20,6 @@ package org.apache.doris.master;
 import org.apache.doris.catalog.Env;
 import org.apache.doris.common.Config;
 import org.apache.doris.common.Pair;
-import org.apache.doris.ha.FrontendNodeType;
 import org.apache.doris.persist.MetaCleaner;
 import org.apache.doris.persist.Storage;
 import org.apache.doris.system.Frontend;
@@ -45,19 +44,11 @@ final class CheckpointController {
     private CheckpointTask pending;
     private String digest;
 
-    static int priority(Frontend fe, String self) {
-        if (self.equals(fe.getNodeName())) {
-            return 2;
-        }
-        if (fe.isAlive()) {
-            if (fe.getRole() == FrontendNodeType.OBSERVER) {
-                return 0;
-            }
-            if (fe.getRole() == FrontendNodeType.FOLLOWER) {
-                return 1;
-            }
-        }
-        return 3;
+    static void orderWorkers(List<Frontend> candidates, String leader, Map<Frontend, Integer> heap) {
+        candidates.removeIf(fe -> !leader.equals(fe.getNodeName()) && (!fe.isAlive() || !heap.containsKey(fe)));
+        // Every eligible replica competes on heap usage. Keep the leader as the last resort.
+        candidates.sort(Comparator.comparingInt(fe ->
+                leader.equals(fe.getNodeName()) ? Integer.MAX_VALUE : heap.get(fe)));
     }
 
     static long target(long base, long finalized, long limit) {
@@ -86,7 +77,7 @@ final class CheckpointController {
             List<Frontend> candidates = env.getFrontends(null);
             Map<Frontend, Integer> heap = new HashMap<>();
             for (Frontend fe : candidates) {
-                if (priority(fe, env.getNodeName()) < 2) {
+                if (fe.isAlive() && !env.getNodeName().equals(fe.getNodeName())) {
                     try {
                         heap.put(fe, CheckpointTransfer.probe(task(env, fe, base, target), fe));
                     } catch (IOException e) {
@@ -94,13 +85,8 @@ final class CheckpointController {
                     }
                 }
             }
-            candidates.removeIf(fe -> !heap.containsKey(fe) && !fe.getNodeName().equals(env.getNodeName()));
-            candidates.sort(Comparator.comparingInt((Frontend fe) -> priority(fe, env.getNodeName()))
-                    .thenComparingInt(fe -> heap.getOrDefault(fe, 100)));
+            orderWorkers(candidates, env.getNodeName(), heap);
             for (Frontend fe : candidates) {
-                if (priority(fe, env.getNodeName()) > 2) {
-                    continue;
-                }
                 CheckpointTask attempt = task(env, fe, base, target);
                 attempt.check(true);
                 try {

@@ -25,7 +25,7 @@ checkpoint_offload_transfer_mb_per_second = 0
 
 | 参考实现 | Doris 入口和取舍 |
 | --- | --- |
-| CheckpointController.runAfterCatalogReady / createImage / selectWorker | master/Checkpoint.doCheckpoint 保留原 Leader 定时器和备份锁，开关启用后进入 master/CheckpointController.run。SR 按堆使用率排其他 FE 并将本机排末尾。这里用签名 HEAD 探测堆、磁盘、基线、进度和忙闲状态，先角色后堆占用，OBSERVER 对应 Learner，之后 FOLLOWER，最后本机。实际执行前再次检查封口范围和最早日志。 |
+| CheckpointController.runAfterCatalogReady / createImage / selectWorker | master/Checkpoint.doCheckpoint 保留原 Leader 定时器和备份锁，开关启用后进入 master/CheckpointController.run。沿用 #52103 的排序。签名 HEAD 探测堆、磁盘、基线、进度和忙闲状态，通过探测的非 Leader FE 统一按堆使用率升序排列，OBSERVER 和 FOLLOWER 同等参与，Leader 始终兜底。实际执行前再次检查封口范围和最早日志。 |
 | CheckpointWorker.setNextCheckpoint / GlobalStateCheckpointWorker.checkEpoch | catalog/Env.startCheckpointWorker 在两种启动入口做一次注册。master/CheckpointWorker.submit 只投递一个任务，固定线程持有独立 MetaContext，初始化和释放 Env、VariableMgr 均在受保护区。升主不更换 Worker。原版 MASTER 降级退出语义不变。 |
 | doCheckpoint、finishCheckpoint、cancelCheckpoint、downloadImage | SR 使用 RPC 下发、结果队列和 HTTP 下载。这里复用 httpv2/meta/MetaService 和已有 FE HTTP 端口，以一次 POST 返回签名结果及文件，省去回调队列与临时文件下载地址。超时由 CompletableFuture 和阶段检查协作处理。相应代价是占用请求线程，连接中断不保证立即停止执行。 |
 | [#58507](https://github.com/StarRocks/starrocks/pull/58507/files) 的 AtomicReference、getAndSet 和 preCheckParamValid | Worker 在同一监视器下认领任务和 future，忙时拒绝。按 epoch、sequence 过滤重复与乱序。相同位点的分发允许摘要一致的幂等确认。生成必须严格推进。 |

@@ -42,7 +42,12 @@ import java.io.ByteArrayInputStream;
 import java.io.IOException;
 import java.nio.file.Files;
 import java.nio.file.Path;
+import java.util.ArrayList;
+import java.util.Arrays;
 import java.util.Collections;
+import java.util.HashMap;
+import java.util.List;
+import java.util.Map;
 
 import static org.junit.jupiter.api.Assertions.assertArrayEquals;
 import static org.junit.jupiter.api.Assertions.assertEquals;
@@ -119,15 +124,27 @@ class CheckpointOffloadTest {
     }
 
     @Test
-    void roleAndHealthOrder() {
-        Frontend learner = new Frontend(FrontendNodeType.OBSERVER, "o", "localhost", 10);
+    void ranksReplicasByHeapAcrossRolesAndKeepsLeaderLast() {
+        Frontend observer = new Frontend(FrontendNodeType.OBSERVER, "o", "localhost", 10);
         Frontend follower = new Frontend(FrontendNodeType.FOLLOWER, "f", "localhost", 11);
-        assertEquals(3, CheckpointController.priority(learner, "l"));
-        learner.setIsAlive(true);
+        Frontend leader = new Frontend(FrontendNodeType.FOLLOWER, "l", "localhost", 12);
+        observer.setIsAlive(true);
         follower.setIsAlive(true);
-        assertEquals(0, CheckpointController.priority(learner, "l"));
-        assertEquals(1, CheckpointController.priority(follower, "l"));
-        assertEquals(2, CheckpointController.priority(follower, "f"));
+        List<Frontend> candidates = new ArrayList<>(Arrays.asList(leader, observer, follower));
+        Map<Frontend, Integer> heap = new HashMap<>();
+        heap.put(observer, 65);
+        heap.put(follower, 25);
+        CheckpointController.orderWorkers(candidates, "l", heap);
+        assertEquals(Arrays.asList(follower, observer, leader), candidates);
+
+        heap.put(observer, 10);
+        CheckpointController.orderWorkers(candidates, "l", heap);
+        assertEquals(Arrays.asList(observer, follower, leader), candidates);
+
+        observer.setIsAlive(false);
+        heap.remove(follower);
+        CheckpointController.orderWorkers(candidates, "l", heap);
+        assertEquals(Collections.singletonList(leader), candidates);
     }
 
     @Test
