@@ -83,7 +83,7 @@ public class MetaService extends RestBaseController {
         }
     }
 
-    @RequestMapping(path = "/checkpoint", method = {RequestMethod.HEAD, RequestMethod.POST, RequestMethod.PUT})
+    @RequestMapping(path = "/checkpoint", method = {RequestMethod.POST, RequestMethod.PUT})
     public void checkpoint(HttpServletRequest request, HttpServletResponse response) throws IOException {
         checkFromValidFe(request);
         try {

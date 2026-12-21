@@ -404,7 +404,8 @@ public class HeartbeatMgr extends MasterDaemon {
         @Override
         public HeartbeatResponse call() {
             HostInfo selfNode = Env.getCurrentEnv().getSelfNode();
-            if (fe.getHost().equals(selfNode.getHost())) {
+            boolean offload = Env.getCurrentEnv().getCheckpointWorker() != null;
+            if (fe.getHost().equals(selfNode.getHost()) && (!offload || fe.getEditLogPort() == selfNode.getPort())) {
                 // heartbeat to self
                 if (Env.getCurrentEnv().isReady()) {
                     return new FrontendHbResponse(fe.getNodeName(), Config.query_port, Config.rpc_port,
@@ -432,10 +433,12 @@ public class HeartbeatMgr extends MasterDaemon {
                 TFrontendPingFrontendResult result = client.ping(request);
                 ok = true;
                 if (result.getStatus() == TFrontendPingFrontendStatusCode.OK) {
-                    return new FrontendHbResponse(fe.getNodeName(), result.getQueryPort(),
+                    FrontendHbResponse response = new FrontendHbResponse(fe.getNodeName(), result.getQueryPort(),
                             result.getRpcPort(), result.getArrowFlightSqlPort(), result.getReplayedJournalId(),
                             System.currentTimeMillis(), result.getVersion(), result.getLastStartupTime(),
                             FeDiskInfo.fromThrifts(result.getDiskInfos()), result.getProcessUUID());
+                    response.setCheckpointResources(result.getCheckpointResources());
+                    return response;
                 } else {
                     return new FrontendHbResponse(fe.getNodeName(), result.getMsg());
                 }

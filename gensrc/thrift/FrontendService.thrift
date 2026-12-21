@@ -830,6 +830,14 @@ struct TDiskInfo {
     8: required string mountedOn
 }
 
+// Scheduling hints only. The worker validates its live state before replay.
+struct TCheckpointResources {
+    1: required i32 heapUsedPercent
+    2: required i64 usableBytes
+    3: required bool available // idle and below local resource limits
+    4: required i64 imageVersion
+}
+
 struct TFrontendPingFrontendResult {
     1: required TFrontendPingFrontendStatusCode status
     2: required string msg
@@ -841,6 +849,7 @@ struct TFrontendPingFrontendResult {
     8: optional list<TDiskInfo> diskInfos
     9: optional i64 processUUID
     10: optional i32 arrowFlightSqlPort
+    11: optional TCheckpointResources checkpointResources
 }
 
 struct TPropertyVal {

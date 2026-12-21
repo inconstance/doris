@@ -58,18 +58,6 @@ public final class CheckpointTransfer {
         Env env = Env.getServingEnv();
         require(env.getCheckpointWorker() != null && !env.isMaster(), "offload unavailable");
         String wire = request.getHeader(TASK);
-        if ("HEAD".equals(request.getMethod())) {
-            CheckpointTask.authenticate(env.getToken(), "probe/" + wire, request.getHeader(MAC));
-            CheckpointTask task = CheckpointTask.parse(wire);
-            task.check(false);
-            CheckpointWorker.resources(Paths.get(env.getImageDir()));
-            require(env.getCheckpointWorker().isIdle() && env.getReplayedJournalId() >= task.target
-                    && new Storage(env.getImageDir()).getLatestImageSeq() == task.base, "worker is behind");
-            String heap = Integer.toString(CheckpointWorker.heapPercent());
-            response.setHeader("X-Doris-Heap", heap);
-            response.setHeader(MAC, CheckpointTask.sign(env.getToken(), "heap/" + wire + "/" + heap));
-            return;
-        }
         boolean push = "PUT".equals(request.getMethod());
         long size = request.getContentLengthLong();
         String digest = request.getHeader(SHA);
@@ -118,20 +106,6 @@ public final class CheckpointTransfer {
         c.setConnectTimeout(Math.min(task.remaining(), 3000));
         c.setReadTimeout(task.remaining());
         return c;
-    }
-
-    static int probe(CheckpointTask task, Frontend fe) throws IOException {
-        HttpURLConnection c = open(task, fe, "HEAD", "probe/" + task.wire());
-        try {
-            c.setReadTimeout(Math.min(task.remaining(), 3000));
-            require(c.getResponseCode() == 200, "unavailable worker");
-            String heap = c.getHeaderField("X-Doris-Heap");
-            CheckpointTask.authenticate(Env.getServingEnv().getToken(), "heap/" + task.wire() + "/" + heap,
-                    c.getHeaderField(MAC));
-            return Integer.parseInt(heap);
-        } finally {
-            c.disconnect();
-        }
     }
 
     static Pair<CheckpointTask, String> generate(CheckpointTask task, Frontend fe) throws Exception {

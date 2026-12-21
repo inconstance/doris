@@ -23,6 +23,8 @@ import org.apache.doris.common.Pair;
 import org.apache.doris.persist.MetaCleaner;
 import org.apache.doris.persist.Storage;
 import org.apache.doris.system.Frontend;
+import org.apache.doris.system.FrontendHbResponse;
+import org.apache.doris.thrift.TCheckpointResources;
 
 import org.apache.logging.log4j.LogManager;
 import org.apache.logging.log4j.Logger;
@@ -44,7 +46,24 @@ final class CheckpointController {
     private CheckpointTask pending;
     private String digest;
 
-    static void orderWorkers(List<Frontend> candidates, String leader, Map<Frontend, Integer> heap) {
+    static void orderWorkers(List<Frontend> candidates, String leader, long base, long target, long now) {
+        // Freeze the ranking for this round even if a new heartbeat arrives during sorting.
+        Map<Frontend, Integer> heap = new HashMap<>();
+        long maxAge = Math.max(1, Config.heartbeat_interval_second) * 3000L;
+        for (Frontend fe : candidates) {
+            FrontendHbResponse hb = fe.getCheckpointHeartbeat();
+            if (hb == null || hb.getHbTime() > now || now - hb.getHbTime() > maxAge
+                    || hb.getReplayedJournalId() < target) {
+                continue;
+            }
+            TCheckpointResources resources = hb.getCheckpointResources();
+            int percent = resources.getHeapUsedPercent();
+            if (resources.isAvailable() && resources.getImageVersion() == base && percent >= 0 && percent <= 100
+                    && percent < Config.metadata_checkpoint_memory_threshold
+                    && resources.getUsableBytes() > Config.checkpoint_offload_min_free_mb * 1048576L) {
+                heap.put(fe, percent);
+            }
+        }
         candidates.removeIf(fe -> !leader.equals(fe.getNodeName()) && (!fe.isAlive() || !heap.containsKey(fe)));
         // Every eligible replica competes on heap usage. Keep the leader as the last resort.
         candidates.sort(Comparator.comparingInt(fe ->
@@ -75,17 +94,7 @@ final class CheckpointController {
                 return;
             }
             List<Frontend> candidates = env.getFrontends(null);
-            Map<Frontend, Integer> heap = new HashMap<>();
-            for (Frontend fe : candidates) {
-                if (fe.isAlive() && !env.getNodeName().equals(fe.getNodeName())) {
-                    try {
-                        heap.put(fe, CheckpointTransfer.probe(task(env, fe, base, target), fe));
-                    } catch (IOException e) {
-                        LOG.info("Skipping checkpoint worker {}: {}", fe.getNodeName(), e.getMessage());
-                    }
-                }
-            }
-            orderWorkers(candidates, env.getNodeName(), heap);
+            orderWorkers(candidates, env.getNodeName(), base, target, System.currentTimeMillis());
             for (Frontend fe : candidates) {
                 CheckpointTask attempt = task(env, fe, base, target);
                 attempt.check(true);

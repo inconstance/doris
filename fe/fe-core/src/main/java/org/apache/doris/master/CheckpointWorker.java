@@ -26,10 +26,13 @@ import org.apache.doris.persist.EditLog;
 import org.apache.doris.persist.Storage;
 import org.apache.doris.persist.meta.MetaHeader;
 import org.apache.doris.qe.VariableMgr;
+import org.apache.doris.thrift.TCheckpointResources;
 
 import org.apache.commons.codec.digest.DigestUtils;
 import org.apache.commons.io.FileUtils;
 import org.apache.commons.io.IOUtils;
+import org.apache.logging.log4j.LogManager;
+import org.apache.logging.log4j.Logger;
 
 import java.io.DataInputStream;
 import java.io.IOException;
@@ -44,10 +47,46 @@ import static org.apache.doris.master.CheckpointTask.require;
 
 /** One permanent checkpoint thread per FE. No publication or journal deletion on this thread. */
 public final class CheckpointWorker extends MasterDaemon {
+    private static final Logger LOG = LogManager.getLogger(CheckpointWorker.class);
+
     private CheckpointTask active;
     private CompletableFuture<Image> result;
     private long epoch;
     private long sequence;
+    private volatile TCheckpointResources diskSample;
+    private long nextSampleNanos;
+
+    // Keep filesystem I/O off the heartbeat RPC thread. Recheck live resources before replay.
+    private void sampleDisk() {
+        long now = System.nanoTime();
+        if (now - nextSampleNanos < 0 && nextSampleNanos != 0) {
+            return;
+        }
+        nextSampleNanos = now + TimeUnit.SECONDS.toNanos(Math.max(1, Config.heartbeat_interval_second));
+        if (Env.getServingEnv().isMaster()) {
+            return;
+        }
+        try {
+            String dir = Env.getServingEnv().getImageDir();
+            long usable = Files.getFileStore(Paths.get(dir)).getUsableSpace();
+            long version = new Storage(dir).getLatestImageSeq();
+            diskSample = new TCheckpointResources(0, usable, false, version);
+        } catch (IOException e) {
+            diskSample = null;
+            LOG.warn("Cannot sample checkpoint storage", e);
+        }
+    }
+
+    public TCheckpointResources heartbeatResources() {
+        TCheckpointResources sample = diskSample;
+        if (sample == null) {
+            return null;
+        }
+        int heap = heapPercent();
+        boolean available = isIdle() && heap < Config.metadata_checkpoint_memory_threshold
+                && sample.getUsableBytes() > Config.checkpoint_offload_min_free_mb * 1048576L;
+        return new TCheckpointResources(heap, sample.getUsableBytes(), available, sample.getImageVersion());
+    }
 
     public CheckpointWorker() {
         super("checkpointWorker", 100);
@@ -124,6 +163,7 @@ public final class CheckpointWorker extends MasterDaemon {
             future = result;
         }
         if (task == null) {
+            sampleDisk();
             return;
         }
         try {

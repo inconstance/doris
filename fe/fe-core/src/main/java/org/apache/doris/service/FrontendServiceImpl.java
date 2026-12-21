@@ -2398,6 +2398,10 @@ public class FrontendServiceImpl implements FrontendService.Iface {
                 long replayedJournalId = Env.getCurrentEnv().getReplayedJournalId();
                 result.setMsg("success");
                 result.setReplayedJournalId(replayedJournalId);
+                Env serving = Env.getServingEnv();
+                if (serving.getCheckpointWorker() != null && !serving.isMaster()) {
+                    result.setCheckpointResources(serving.getCheckpointWorker().heartbeatResources());
+                }
                 result.setQueryPort(Config.query_port);
                 result.setRpcPort(Config.rpc_port);
                 result.setArrowFlightSqlPort(Config.arrow_flight_sql_port);
