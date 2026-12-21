@@ -608,9 +608,9 @@ public class EditLog {
                 case OperationType.OP_REMOVE_FRONTEND: {
                     Frontend fe = (Frontend) journal.getData();
                     env.replayDropFrontend(fe);
-                    if (fe.getNodeName().equals(Env.getCurrentEnv().getNodeName())) {
+                    if (!Env.isOffloadReplay() && fe.getNodeName().equals(Env.getCurrentEnv().getNodeName())) {
                         LOG.warn("current fe {} is removed. will exit", fe);
-                        Env.exitOnReplayFailure("EditLog replay failure");
+                        System.exit(-1);
                     }
                     break;
                 }
@@ -1480,6 +1480,9 @@ public class EditLog {
              */
             LOG.warn("[INCONSISTENT META] replay log {} failed, journal {}: {}", logId, journal, e.getMessage(), e);
         } catch (Exception e) {
+            if (Env.isOffloadReplay()) {
+                throw new IllegalStateException("Failed checkpoint replay at " + logId + ", op " + opCode, e);
+            }
             short[] ignoreExceptionLogIds = Config.skip_operation_types_on_replay_exception;
             boolean skip = false;
             for (short ignoreLogId : ignoreExceptionLogIds) {
@@ -1490,7 +1493,7 @@ public class EditLog {
             }
             if (!skip) {
                 LOG.error("replay Operation Type {}, log id: {}", opCode, logId, e);
-                Env.exitOnReplayFailure("EditLog replay failure");
+                System.exit(-1);
             } else {
                 LOG.warn("Skip replay Operation Type {} due to exception, log id: {}", opCode, logId, e);
             }
@@ -1517,6 +1520,9 @@ public class EditLog {
 
     // NOTICE: No guarantee atomicity of entries
     private <T extends Writable> void logEdit(short op, List<T> entries) throws IOException {
+        if (Env.isOffloadReplay()) {
+            throw new IllegalStateException("Checkpoint cannot write a journal");
+        }
         int itemNum = Math.max(1, Math.min(Config.batch_edit_log_max_item_num, entries.size()));
         JournalBatch batch = new JournalBatch(itemNum);
         long batchCount = 0;
@@ -1612,6 +1618,9 @@ public class EditLog {
      * Write an operation to the edit log. Do not sync to persistent store yet.
      */
     private long logEdit(short op, Writable writable) {
+        if (Env.isOffloadReplay()) {
+            throw new IllegalStateException("Checkpoint cannot write a journal");
+        }
         if (this.getNumEditStreams() == 0) {
             LOG.error("Fatal Error : no editLog stream", new Exception());
             throw new Error("Fatal Error : no editLog stream");

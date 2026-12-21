@@ -56,6 +56,12 @@ final class CheckpointTask {
                 Math.min(expires - System.currentTimeMillis(), Config.checkpoint_offload_timeout_seconds * 1000L));
     }
 
+    CheckpointTask completed(long actual) throws IOException {
+        remaining();
+        require(base < actual && actual <= target, "invalid completed journal");
+        return new CheckpointTask(cluster, epoch, sequence, base, actual, leader, worker, expires);
+    }
+
     String wire() {
         return "v1:" + FeConstants.meta_version + ":" + cluster + ":" + epoch + ":" + sequence + ":"
                 + base + ":" + target + ":" + leader + ":" + worker + ":" + expires;

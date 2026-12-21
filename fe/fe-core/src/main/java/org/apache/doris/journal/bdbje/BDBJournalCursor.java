@@ -59,6 +59,9 @@ public class BDBJournalCursor implements JournalCursor {
         try {
             cursor = new BDBJournalCursor(env, fromKey, toKey, exitIfNotFound);
         } catch (Exception e) {
+            if (Env.isOffloadReplay()) {
+                throw new IllegalStateException("Cannot open cursor at " + fromKey, e);
+            }
             LOG.error("new BDBJournalCursor error.", e);
         }
         return cursor;
@@ -127,8 +130,11 @@ public class BDBJournalCursor implements JournalCursor {
                         entity.readFields(in);
                         entity.setDataSize(retData.length);
                     } catch (Exception e) {
+                        if (Env.isOffloadReplay()) {
+                            throw e;
+                        }
                         LOG.error("fail to read journal entity key={}, will exit", currentKey, e);
-                        Env.exitOnReplayFailure("BDBJournalCursor replay failure");
+                        System.exit(-1);
                     }
                     currentKey++;
                     return Pair.of(key, entity);
@@ -158,6 +164,9 @@ public class BDBJournalCursor implements JournalCursor {
                 }
             }
         } catch (Exception e) {
+            if (Env.isOffloadReplay()) {
+                throw new IllegalStateException("Cannot decode journal " + currentKey, e);
+            }
             LOG.warn("Catch an exception when get next JournalEntity. key:{}", currentKey, e);
             return null;
         }

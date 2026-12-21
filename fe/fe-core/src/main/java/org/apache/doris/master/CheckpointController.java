@@ -19,6 +19,7 @@ package org.apache.doris.master;
 
 import org.apache.doris.catalog.Env;
 import org.apache.doris.common.Config;
+import org.apache.doris.common.Pair;
 import org.apache.doris.ha.FrontendNodeType;
 import org.apache.doris.persist.MetaCleaner;
 import org.apache.doris.persist.Storage;
@@ -30,7 +31,9 @@ import org.apache.logging.log4j.Logger;
 import java.io.IOException;
 import java.nio.file.Path;
 import java.util.Comparator;
+import java.util.HashMap;
 import java.util.List;
+import java.util.Map;
 import java.util.concurrent.locks.ReentrantReadWriteLock;
 
 import static org.apache.doris.master.CheckpointTask.require;
@@ -81,7 +84,19 @@ final class CheckpointController {
                 return;
             }
             List<Frontend> candidates = env.getFrontends(null);
-            candidates.sort(Comparator.comparingInt(fe -> priority(fe, env.getNodeName())));
+            Map<Frontend, Integer> heap = new HashMap<>();
+            for (Frontend fe : candidates) {
+                if (priority(fe, env.getNodeName()) < 2) {
+                    try {
+                        heap.put(fe, CheckpointTransfer.probe(task(env, fe, base, target), fe));
+                    } catch (IOException e) {
+                        LOG.info("Skipping checkpoint worker {}: {}", fe.getNodeName(), e.getMessage());
+                    }
+                }
+            }
+            candidates.removeIf(fe -> !heap.containsKey(fe) && !fe.getNodeName().equals(env.getNodeName()));
+            candidates.sort(Comparator.comparingInt((Frontend fe) -> priority(fe, env.getNodeName()))
+                    .thenComparingInt(fe -> heap.getOrDefault(fe, 100)));
             for (Frontend fe : candidates) {
                 if (priority(fe, env.getNodeName()) > 2) {
                     continue;
@@ -89,11 +104,14 @@ final class CheckpointController {
                 CheckpointTask attempt = task(env, fe, base, target);
                 attempt.check(true);
                 try {
-                    digest = CheckpointTransfer.generate(attempt, fe);
-                    pending = attempt;
-                    LOG.info("Published checkpoint {} from {} epoch {} task {}", target, fe.getNodeName(),
+                    Pair<CheckpointTask, String> result = CheckpointTransfer.generate(attempt, fe);
+                    pending = result.first;
+                    digest = result.second;
+                    LOG.info("Published checkpoint {} from {} epoch {} task {}", pending.target, fe.getNodeName(),
                             attempt.epoch, attempt.sequence);
                     break;
+                } catch (CheckpointWorker.ReplayFailure e) {
+                    throw e;
                 } catch (Exception e) {
                     LOG.warn("Failed checkpoint {} on {}", target, fe.getNodeName(), e);
                     // Never retry over a successfully renamed image, even if directory sync failed.

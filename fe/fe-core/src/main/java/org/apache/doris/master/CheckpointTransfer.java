@@ -19,6 +19,7 @@ package org.apache.doris.master;
 
 import org.apache.doris.catalog.Env;
 import org.apache.doris.common.Config;
+import org.apache.doris.common.Pair;
 import org.apache.doris.common.util.HttpURLUtil;
 import org.apache.doris.common.util.NetUtils;
 import org.apache.doris.persist.MetaCleaner;
@@ -56,6 +57,18 @@ public final class CheckpointTransfer {
         Env env = Env.getServingEnv();
         require(env.getCheckpointWorker() != null && !env.isMaster(), "offload unavailable");
         String wire = request.getHeader(TASK);
+        if ("HEAD".equals(request.getMethod())) {
+            CheckpointTask.authenticate(env.getToken(), "probe/" + wire, request.getHeader(MAC));
+            CheckpointTask task = CheckpointTask.parse(wire);
+            task.check(false);
+            CheckpointWorker.resources(Paths.get(env.getImageDir()));
+            require(env.getReplayedJournalId() >= task.target
+                    && new Storage(env.getImageDir()).getLatestImageSeq() == task.base, "worker is behind");
+            String heap = Integer.toString(CheckpointWorker.heapPercent());
+            response.setHeader("X-Doris-Heap", heap);
+            response.setHeader(MAC, CheckpointTask.sign(env.getToken(), "heap/" + wire + "/" + heap));
+            return;
+        }
         boolean push = "PUT".equals(request.getMethod());
         long size = request.getContentLengthLong();
         String digest = request.getHeader(SHA);
@@ -79,9 +92,14 @@ public final class CheckpointTransfer {
             response.setContentType("application/octet-stream");
             response.setContentLengthLong(size);
             response.setHeader(SHA, image.digest);
+            response.setHeader(REPLAY, Long.toString(image.actual));
             response.setHeader(MAC, CheckpointTask.sign(env.getToken(),
-                    "result/" + wire + "/" + size + "/" + image.digest));
+                    "result/" + wire + "/" + image.actual + "/" + size + "/" + image.digest));
             Files.copy(image.path, response.getOutputStream());
+        } catch (CheckpointWorker.ReplayFailure e) {
+            response.setHeader(MAC, CheckpointTask.sign(env.getToken(), "replay-failure/" + wire));
+            response.setStatus(422);
+            org.apache.logging.log4j.LogManager.getLogger(CheckpointTransfer.class).warn("Replay failed", e);
         }
     }
 
@@ -100,26 +118,47 @@ public final class CheckpointTransfer {
         return c;
     }
 
-    static String generate(CheckpointTask task, Frontend fe) throws Exception {
+    static int probe(CheckpointTask task, Frontend fe) throws IOException {
+        HttpURLConnection c = open(task, fe, "HEAD", "probe/" + task.wire());
+        try {
+            c.setReadTimeout(Math.min(task.remaining(), 3000));
+            require(c.getResponseCode() == 200, "unavailable worker");
+            String heap = c.getHeaderField("X-Doris-Heap");
+            CheckpointTask.authenticate(Env.getServingEnv().getToken(), "heap/" + task.wire() + "/" + heap,
+                    c.getHeaderField(MAC));
+            return Integer.parseInt(heap);
+        } finally {
+            c.disconnect();
+        }
+    }
+
+    static Pair<CheckpointTask, String> generate(CheckpointTask task, Frontend fe) throws Exception {
         Env env = Env.getServingEnv();
         if (task.leader.equals(task.worker)) {
             try (CheckpointWorker.Image image = env.getCheckpointWorker().submit(task);
                     InputStream in = Files.newInputStream(image.path)) {
-                install(task, in, Files.size(image.path), image.digest, true);
-                return image.digest;
+                CheckpointTask completed = task.completed(image.actual);
+                install(completed, in, Files.size(image.path), image.digest, true);
+                return Pair.of(completed, image.digest);
             }
         }
         HttpURLConnection c = open(task, fe, "POST", "generate/" + task.wire());
         try {
+            if (c.getResponseCode() == 422) {
+                CheckpointTask.authenticate(env.getToken(), "replay-failure/" + task.wire(), c.getHeaderField(MAC));
+                throw new CheckpointWorker.ReplayFailure(null);
+            }
             require(c.getResponseCode() == 200, "worker rejected checkpoint");
+            long actual = Long.parseLong(c.getHeaderField(REPLAY));
+            CheckpointTask completed = task.completed(actual);
             long size = c.getContentLengthLong();
             String digest = c.getHeaderField(SHA);
-            CheckpointTask.authenticate(env.getToken(), "result/" + task.wire() + "/" + size + "/" + digest,
+            CheckpointTask.authenticate(env.getToken(), "result/" + task.wire() + "/" + actual + "/" + size + "/" + digest,
                     c.getHeaderField(MAC));
             try (InputStream in = c.getInputStream()) {
-                install(task, in, size, digest, true);
+                install(completed, in, size, digest, true);
             }
-            return digest;
+            return Pair.of(completed, digest);
         } finally {
             c.disconnect();
         }

@@ -57,10 +57,12 @@ public final class CheckpointWorker extends MasterDaemon {
     }
 
     static final class Image implements AutoCloseable {
+        final long actual;
         final Path path;
         final String digest;
 
-        Image(Path path) throws IOException {
+        Image(Path path, long actual) throws IOException {
+            this.actual = actual;
             this.path = path;
             try (InputStream in = Files.newInputStream(path)) {
                 digest = DigestUtils.sha256Hex(in);
@@ -70,6 +72,12 @@ public final class CheckpointWorker extends MasterDaemon {
         @Override
         public void close() throws IOException {
             FileUtils.deleteDirectory(path.getParent().toFile());
+        }
+    }
+
+    static final class ReplayFailure extends IOException {
+        ReplayFailure(Throwable cause) {
+            super("Checkpoint journal replay failed", cause);
         }
     }
 
@@ -90,6 +98,9 @@ public final class CheckpointWorker extends MasterDaemon {
             // Ownership may have passed to the future just as the caller timed out.
             if (!future.cancel(false) && !future.isCompletedExceptionally()) {
                 future.join().close();
+            }
+            if (e.getCause() instanceof ReplayFailure) {
+                throw (ReplayFailure) e.getCause();
             }
             throw e;
         }
@@ -121,10 +132,14 @@ public final class CheckpointWorker extends MasterDaemon {
         }
     }
 
-    static void resources(Path dir) throws IOException {
+    static int heapPercent() {
         Runtime jvm = Runtime.getRuntime();
         long used = jvm.totalMemory() - jvm.freeMemory();
-        require(used * 100 / jvm.maxMemory() < Config.metadata_checkpoint_memory_threshold, "heap pressure");
+        return (int) (used * 100 / jvm.maxMemory());
+    }
+
+    static void resources(Path dir) throws IOException {
+        require(heapPercent() < Config.metadata_checkpoint_memory_threshold, "heap pressure");
         require(Files.getFileStore(dir).getUsableSpace() > Config.checkpoint_offload_min_free_mb * 1048576L,
                 "disk pressure");
     }
@@ -140,7 +155,8 @@ public final class CheckpointWorker extends MasterDaemon {
         require(min > 0 && min <= task.base + 1 && log.getFinalizedJournalId() >= task.target
                 && (serving.isMaster() || serving.getReplayedJournalId() >= task.target), "journal unavailable");
         Path stage = Files.createTempDirectory(dir, "offload-");
-        Path image = stage.resolve("image." + task.target);
+        long pos = task.base;
+        Path image;
         try {
             try {
                 VariableMgr.createDefaultSessionVariableForCkpt();
@@ -149,18 +165,26 @@ public final class CheckpointWorker extends MasterDaemon {
                 copy.setEditLog(log);
                 copy.loadImage(dir.toString());
                 require(copy.getReplayedJournalId() == task.base, "image base changed");
-                long pos = task.base;
+
                 while (pos < task.target) {
                     task.check(false);
                     resources(dir);
-                    pos += Math.min(4096, task.target - pos);
-                    copy.replayJournal(pos);
-                    require(copy.getReplayedJournalId() == pos, "incomplete replay");
+                    pos += Math.min(1024, task.target - pos);
+                    try {
+                        copy.replayJournal(pos);
+                        require(copy.getReplayedJournalId() == pos, "incomplete replay");
+                    } catch (Exception e) {
+                        throw new ReplayFailure(e);
+                    }
+                    if (heapPercent() >= Config.checkpoint_offload_stop_heap_percent) {
+                        break;
+                    }
                 }
                 copy.postProcessAfterMetadataReplayed(false);
                 task.check(false);
                 resources(dir);
-                copy.saveImage(image.toFile(), task.target);
+                image = stage.resolve("image." + pos);
+                copy.saveImage(image.toFile(), pos);
             } finally {
                 release();
             }
@@ -168,18 +192,18 @@ public final class CheckpointWorker extends MasterDaemon {
             Files.copy(dir.resolve(Storage.VERSION_FILE), stage.resolve(Storage.VERSION_FILE));
             try (DataInputStream in = new DataInputStream(Files.newInputStream(image))) {
                 IOUtils.skipFully(in, MetaHeader.read(image.toFile()).getEnd());
-                require(in.readInt() == FeConstants.meta_version && in.readLong() == task.target, "invalid header");
+                require(in.readInt() == FeConstants.meta_version && in.readLong() == pos, "invalid header");
             }
             try {
                 VariableMgr.createDefaultSessionVariableForCkpt();
                 Env verify = Env.getCurrentEnv();
                 require(verify != serving, "serving env selected");
                 verify.loadImage(stage.toString());
-                require(verify.getReplayedJournalId() == task.target, "invalid image");
+                require(verify.getReplayedJournalId() == pos, "invalid image");
             } finally {
                 release();
             }
-            Image verified = new Image(image);
+            Image verified = new Image(image, pos);
             task.check(false);
             return verified;
         } catch (Throwable e) {
