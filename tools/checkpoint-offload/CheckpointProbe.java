@@ -17,8 +17,15 @@
 
 import org.apache.doris.DorisFE;
 import org.apache.doris.catalog.Env;
+import org.apache.doris.common.ClientPool;
 import org.apache.doris.common.Config;
 import org.apache.doris.common.FeConstants;
+import org.apache.doris.common.GenericPool;
+import org.apache.doris.common.ThriftServer;
+import org.apache.doris.thrift.FrontendService;
+import org.apache.doris.thrift.TNetworkAddress;
+
+import org.apache.commons.pool2.impl.GenericKeyedObjectPoolConfig;
 
 import java.io.*;
 import java.net.*;
@@ -27,6 +34,19 @@ import java.lang.management.ManagementFactory;
 import java.util.List;
 
 public class CheckpointProbe {
+    // The test pair shares one IP. Route only the heartbeat socket, leaving ping and its reply intact.
+    private static void routeHeartbeat() {
+        ClientPool.frontendHeartbeatPool = new GenericPool<FrontendService.Client>("FrontendService",
+                new GenericKeyedObjectPoolConfig(), 2000,
+                Config.thrift_server_type.equalsIgnoreCase(ThriftServer.THREADED_SELECTOR)) {
+            @Override
+            public FrontendService.Client borrowObject(TNetworkAddress address) throws Exception {
+                address.setPort(19120);
+                return super.borrowObject(address);
+            }
+        };
+    }
+
     public static void main(String[] args) {
         FeConstants.checkpoint_interval_second = 1;
         // Two loopback FEs use distinct ports. Route only the leader's checkpoint requests.
@@ -50,7 +70,9 @@ public class CheckpointProbe {
             try (var out = new PrintWriter(new FileWriter("samples.csv"), true)) {
                 while (!Files.exists(Path.of("monitor"))) Thread.sleep(100);
                 Env env = Env.getServingEnv();
+                if (Boolean.getBoolean("test.routeHeartbeat")) routeHeartbeat();
                 var worker = env.getCheckpointWorker();
+                long target = -1;
                 boolean promoted = false;
                 if (worker != null) Files.writeString(Path.of("worker"), "" + worker.getId());
                 while (true) {
@@ -63,7 +85,21 @@ public class CheckpointProbe {
                             +os.getProcessCpuTime()+","+env.getReplayedJournalId());
                     if (Files.deleteIfExists(Path.of("roll"))) {
                         env.getEditLog().rollEditLog();
-                        Files.writeString(Path.of("target"), ""+env.getEditLog().getFinalizedJournalId());
+                        target = env.getEditLog().getFinalizedJournalId();
+                        Files.writeString(Path.of("target"), "" + target);
+                    }
+                    if (target > 0 && worker != null) {
+                        for (var fe : env.getFrontends(null)) {
+                            var hb = fe.getCheckpointHeartbeat();
+                            if (hb != null && hb.getRpcPort() == 19120 && hb.getReplayedJournalId() >= target) {
+                                var sample = hb.getCheckpointResources();
+                                Files.writeString(Path.of("heartbeat-" + target),
+                                        hb.getName() + "," + sample.getHeapUsedPercent()
+                                                + "," + sample.getUsableBytes() + "," + sample.isAvailable());
+                                target = -1;
+                                break;
+                            }
+                        }
                     }
                     if (Files.deleteIfExists(Path.of("recover"))) Config.checkpoint_offload_min_free_mb = 100;
                     if (Files.deleteIfExists(Path.of("gc"))) System.gc();

@@ -26,6 +26,10 @@ import org.apache.doris.journal.bdbje.BDBJournalCursor;
 import org.apache.doris.persist.EditLog;
 import org.apache.doris.persist.OperationType;
 import org.apache.doris.system.Frontend;
+import org.apache.doris.system.FrontendHbResponse;
+import org.apache.doris.thrift.TCheckpointResources;
+import org.apache.doris.thrift.TFrontendPingFrontendResult;
+import org.apache.doris.thrift.TFrontendPingFrontendStatusCode;
 
 import com.sleepycat.bind.tuple.LongBinding;
 import com.sleepycat.je.Database;
@@ -34,6 +38,8 @@ import com.sleepycat.je.DatabaseEntry;
 import com.sleepycat.je.Environment;
 import com.sleepycat.je.EnvironmentConfig;
 import org.apache.commons.codec.digest.DigestUtils;
+import org.apache.thrift.TDeserializer;
+import org.apache.thrift.TSerializer;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.io.TempDir;
 import org.mockito.MockedStatic;
@@ -45,12 +51,11 @@ import java.nio.file.Path;
 import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.Collections;
-import java.util.HashMap;
 import java.util.List;
-import java.util.Map;
 
 import static org.junit.jupiter.api.Assertions.assertArrayEquals;
 import static org.junit.jupiter.api.Assertions.assertEquals;
+import static org.junit.jupiter.api.Assertions.assertNull;
 import static org.junit.jupiter.api.Assertions.assertThrows;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 import static org.mockito.Mockito.mock;
@@ -131,20 +136,71 @@ class CheckpointOffloadTest {
         observer.setIsAlive(true);
         follower.setIsAlive(true);
         List<Frontend> candidates = new ArrayList<>(Arrays.asList(leader, observer, follower));
-        Map<Frontend, Integer> heap = new HashMap<>();
-        heap.put(observer, 65);
-        heap.put(follower, 25);
-        CheckpointController.orderWorkers(candidates, "l", heap);
+        observer.handleHbResponse(heartbeat("o", 65), false);
+        follower.handleHbResponse(heartbeat("f", 25), false);
+        CheckpointController.orderWorkers(candidates, "l", 100, 300, 1000);
         assertEquals(Arrays.asList(follower, observer, leader), candidates);
 
-        heap.put(observer, 10);
-        CheckpointController.orderWorkers(candidates, "l", heap);
+        observer.handleHbResponse(heartbeat("o", 10), false);
+        CheckpointController.orderWorkers(candidates, "l", 100, 300, 1000);
         assertEquals(Arrays.asList(observer, follower, leader), candidates);
 
         observer.setIsAlive(false);
-        heap.remove(follower);
-        CheckpointController.orderWorkers(candidates, "l", heap);
+        FrontendHbResponse legacy = heartbeat("f", 0);
+        legacy.setCheckpointResources(null);
+        follower.handleHbResponse(legacy, false);
+        CheckpointController.orderWorkers(candidates, "l", 100, 300, 1000);
         assertEquals(Collections.singletonList(leader), candidates);
+    }
+
+    private FrontendHbResponse heartbeat(String name, int heap) {
+        FrontendHbResponse response = new FrontendHbResponse(name, 0, 0, 0, 300, 1000, "test", 0, null, 0);
+        response.setCheckpointResources(new TCheckpointResources(heap, Long.MAX_VALUE, true, 100));
+        return response;
+    }
+
+    @Test
+    void optionalResourceFieldSurvivesThriftRoundTrip() throws Exception {
+        TFrontendPingFrontendResult ping = new TFrontendPingFrontendResult(
+                TFrontendPingFrontendStatusCode.OK, "success", 9030, 9020, 300, "test");
+        TFrontendPingFrontendResult decoded = new TFrontendPingFrontendResult();
+        TSerializer serializer = new TSerializer();
+        TDeserializer deserializer = new TDeserializer();
+        deserializer.deserialize(decoded, serializer.serialize(ping));
+        assertNull(decoded.getCheckpointResources());
+        ping.setCheckpointResources(heartbeat("f", 42).getCheckpointResources());
+        deserializer.deserialize(decoded, serializer.serialize(ping));
+        assertEquals(ping.getCheckpointResources(), decoded.getCheckpointResources());
+        assertEquals(300, decoded.getReplayedJournalId());
+    }
+
+    @Test
+    void excludesStaleReplayedAndIneligibleHeartbeats() {
+        Frontend peer = new Frontend(FrontendNodeType.FOLLOWER, "f", "localhost", 11);
+        peer.setIsAlive(true);
+        FrontendHbResponse hb = heartbeat("f", 15);
+        peer.handleHbResponse(hb, false);
+        assertExcluded(peer, 100, 300, Long.MAX_VALUE);
+        assertExcluded(peer, 100, 301, 1000);
+        assertExcluded(peer, 101, 300, 1000);
+        peer.handleHbResponse(hb, true);
+        assertExcluded(peer, 100, 300, 1000);
+        peer.handleHbResponse(heartbeat("f", 99), false);
+        assertExcluded(peer, 100, 300, 1000);
+        FrontendHbResponse busy = heartbeat("f", 15);
+        busy.getCheckpointResources().setAvailable(false);
+        peer.handleHbResponse(busy, false);
+        assertExcluded(peer, 100, 300, 1000);
+        FrontendHbResponse full = heartbeat("f", 15);
+        full.getCheckpointResources().setUsableBytes(0);
+        peer.handleHbResponse(full, false);
+        assertExcluded(peer, 100, 300, 1000);
+    }
+
+    private void assertExcluded(Frontend peer, long base, long target, long now) {
+        List<Frontend> candidates = new ArrayList<>(Collections.singletonList(peer));
+        CheckpointController.orderWorkers(candidates, "l", base, target, now);
+        assertTrue(candidates.isEmpty());
     }
 
     @Test

@@ -62,6 +62,8 @@ sys_log_level = INFO
     opts=re.findall(r'--add-opens=[^ "\n]+',(root/'conf/fe.conf').read_text())
     cmd=['java','-Xms512m','-Xmx2048m','-XX:ActiveProcessorCount=4','-Xlog:gc:file=gc.log',*opts,
          '-cp',cp,'CheckpointProbe']
+    if d==L and mode!='election':
+        cmd.insert(1, '-Dtest.routeHeartbeat=true')
     if d!=L: cmd+=['-helper','127.0.0.1:19010']
     p=subprocess.Popen(cmd,cwd=d,env=dict(os.environ,DORIS_HOME=str(d),PID_DIR=str(d),LOG_DIR=str(d/'log')),stdout=open(d/'console','a'),stderr=subprocess.STDOUT)
     procs[d]=p
@@ -148,7 +150,12 @@ def experiment(n):
         if (L/'target').exists() and len(sql(b,'show tables from ckdb'))==n: break
     target=int((L/'target').read_text())
     for _ in range(120):
-        if any(x["Name"]==name and x["LastHeartbeat"] is not None for x in sql(a,"show frontends")): break
+        if mode=='stock': break
+        sample=L/f'heartbeat-{target}'
+        if sample.exists() and sample.read_text().startswith(name+','):
+            assert sample.read_text().split(',')[-1] == ('false' if mode=='pressure' else 'true')
+            print('Thrift heartbeat confirmed',sample.read_text(),flush=True)
+            break
         time.sleep(.1)
     else: raise TimeoutError("observer heartbeat")
     for d in (L,O): (d/'gc').touch()
@@ -163,6 +170,7 @@ def experiment(n):
             if 'peer rejected checkpoint' in (L/'log/fe.log').read_text(): break
         else: raise AssertionError("no failed push")
         assert dest.exists() and not peer.exists()
+        assert f'Failed checkpoint {target} on {name}' not in (L/'log/fe.log').read_text()
         assert "Distributed checkpoint" not in (L/'log/fe.log').read_text()
         (O/'recover').touch()
     for _ in range(800):
