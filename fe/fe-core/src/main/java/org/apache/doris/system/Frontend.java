@@ -63,11 +63,10 @@ public class Frontend implements Writable {
     private List<FeDiskInfo> diskInfos;
 
     private volatile boolean isAlive = false;
-    // Publish progress, receipt time and resource readings together. Replayed heartbeats are never eligible.
-    private transient volatile FrontendHbResponse checkpointHeartbeat;
+    private transient volatile double heapUsedPercent;
 
-    public FrontendHbResponse getCheckpointHeartbeat() {
-        return checkpointHeartbeat;
+    public double getHeapUsedPercent() {
+        return heapUsedPercent;
     }
 
     private long processUUID = 0;
@@ -203,8 +202,9 @@ public class Frontend implements Writable {
             }
             heartbeatErrMsg = hbResponse.getMsg() == null ? "Unknown error" : hbResponse.getMsg();
         }
-        checkpointHeartbeat = !isReplay && isAlive && hbResponse.getCheckpointResources() != null
-                ? hbResponse : null;
+        if (!isReplay && isAlive) {
+            heapUsedPercent = hbResponse.getHeapUsedPercent();
+        }
         return isChanged;
     }
 

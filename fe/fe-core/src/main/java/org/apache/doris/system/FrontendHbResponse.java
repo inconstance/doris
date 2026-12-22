@@ -20,7 +20,6 @@ package org.apache.doris.system;
 import org.apache.doris.common.io.Writable;
 import org.apache.doris.service.ExecuteEnv;
 import org.apache.doris.service.FeDiskInfo;
-import org.apache.doris.thrift.TCheckpointResources;
 
 import com.google.gson.annotations.SerializedName;
 
@@ -45,15 +44,14 @@ public class FrontendHbResponse extends HeartbeatResponse implements Writable {
     private long feStartTime;
     private long processUUID;
     private List<FeDiskInfo> diskInfos;
-    // Local scheduling hint. Do not persist sampled resources in the heartbeat journal.
-    private transient TCheckpointResources checkpointResources;
+    private transient double heapUsedPercent;
 
-    public TCheckpointResources getCheckpointResources() {
-        return checkpointResources;
+    public double getHeapUsedPercent() {
+        return heapUsedPercent;
     }
 
-    public void setCheckpointResources(TCheckpointResources resources) {
-        checkpointResources = resources;
+    public void setHeapUsedPercent(double heapUsedPercent) {
+        this.heapUsedPercent = heapUsedPercent;
     }
 
     public FrontendHbResponse() {

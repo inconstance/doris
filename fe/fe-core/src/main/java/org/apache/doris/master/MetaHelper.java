@@ -157,6 +157,10 @@ public class MetaHelper {
     // download file from remote node
     public static void getRemoteFile(String urlStr, int timeout, File file)
             throws IOException {
+        getRemoteFile(urlStr, timeout, file, null);
+    }
+
+    static void getRemoteFile(String urlStr, int timeout, File file, String expectedDigest) throws IOException {
         HttpURLConnection conn = null;
         checkFile(file);
         OutputStream out = new FileOutputStream(file);
@@ -165,6 +169,9 @@ public class MetaHelper {
             conn.setConnectTimeout(timeout);
             conn.setReadTimeout(timeout);
 
+            if (expectedDigest != null) {
+                conn.setInstanceFollowRedirects(false);
+            }
             // Get image size
             long imageSize = -1;
             String imageSizeStr = conn.getHeaderField(X_IMAGE_SIZE);
@@ -173,6 +180,10 @@ public class MetaHelper {
             }
             if (imageSize < 0) {
                 throw new IOException(getResponse(conn));
+            }
+            if (expectedDigest != null && (imageSize == 0
+                    || imageSize > file.getUsableSpace() - Config.checkpoint_offload_min_free_mb * 1048576L)) {
+                throw new IOException("Invalid checkpoint size or insufficient disk space");
             }
             String remoteMd5 = conn.getHeaderField(X_IMAGE_MD5);
             BufferedInputStream bin = new BufferedInputStream(conn.getInputStream());
@@ -184,9 +195,18 @@ public class MetaHelper {
                 throw new IOException("Unexpected image size, expected: " + imageSize + ", actual: " + bytes);
             }
 
+            if (expectedDigest != null) {
+                if (!expectedDigest.equals(CheckpointImage.digest(file.toPath()))) {
+                    throw new IOException("Checkpoint digest mismatch");
+                }
+                return;
+            }
             // if remoteMd5 not null ,we need check md5
             if (remoteMd5 != null) {
-                String localMd5 = DigestUtils.md5Hex(new FileInputStream(file));
+                String localMd5;
+                try (FileInputStream in = new FileInputStream(file)) {
+                    localMd5 = DigestUtils.md5Hex(in);
+                }
                 if (!remoteMd5.equals(localMd5)) {
                     throw new IOException("Unexpected image md5, expected: " + remoteMd5 + ", actual: " + localMd5);
                 }

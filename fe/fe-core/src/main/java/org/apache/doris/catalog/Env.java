@@ -443,7 +443,7 @@ public class Env {
 
     private static Env CHECKPOINT = null;
     private static volatile long checkpointThreadId = -1;
-    private Checkpoint checkpointer;
+    private volatile Checkpoint checkpointer;
     private volatile CheckpointWorker checkpointWorker;
 
     // Serialize the final membership check with add/drop/modify frontend. No network calls under this lock.
@@ -494,6 +494,7 @@ public class Env {
         }
         System.exit(-1);
     }
+
     protected List<HostInfo> helperNodes = Lists.newArrayList();
     protected HostInfo selfNode = null;
 
@@ -1117,7 +1118,6 @@ public class Env {
         return getCurrentEnv().getAuditEventProcessor();
     }
 
-    // For unit test only
     public Checkpoint getCheckpointer() {
         return checkpointer;
     }
@@ -3232,7 +3232,11 @@ public class Env {
         listener.start();
     }
 
-    public synchronized boolean replayJournal(long toJournalId) {
+    public boolean replayJournal(long toJournalId) {
+        return replayJournal(toJournalId, null);
+    }
+
+    public synchronized boolean replayJournal(long toJournalId, java.util.function.BooleanSupplier stopAfterBatch) {
         long newToJournalId = toJournalId;
         if (newToJournalId == -1) {
             newToJournalId = getMaxJournalId();
@@ -3244,16 +3248,23 @@ public class Env {
         LOG.info("replayed journal id is {}, replay to journal id is {}", replayedJournalId, newToJournalId);
         JournalCursor cursor = editLog.read(replayedJournalId.get() + 1, newToJournalId);
         if (cursor == null) {
+            if (stopAfterBatch != null) {
+                throw new IllegalStateException("Cannot open checkpoint journal cursor");
+            }
             LOG.warn("failed to get cursor from {} to {}", replayedJournalId.get() + 1, newToJournalId);
             return false;
         }
 
         long startTime = System.currentTimeMillis();
         boolean hasLog = false;
+        int batchSize = 0;
         while (true) {
             long entityStartTime = System.currentTimeMillis();
             Pair<Long, JournalEntity> kv = cursor.next();
             if (kv == null) {
+                if (stopAfterBatch != null && replayedJournalId.get() != newToJournalId) {
+                    throw new IllegalStateException("Checkpoint journal ended at " + replayedJournalId.get());
+                }
                 break;
             }
             Long logId = kv.first;
@@ -3297,6 +3308,12 @@ public class Env {
                 LOG.warn("entityCost:{} loadJournalCost:{} logId:{} replayedJournalId:{} code:{} size:{}",
                         entityCost, loadJournalCost, logId, replayedJournalId, entity.getOpCode(),
                         entity.getDataSize());
+            }
+            if (stopAfterBatch != null && ++batchSize == 1024) {
+                batchSize = 0;
+                if (stopAfterBatch.getAsBoolean()) {
+                    break;
+                }
             }
         }
         long cost = System.currentTimeMillis() - startTime;

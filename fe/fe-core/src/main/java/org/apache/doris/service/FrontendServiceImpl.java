@@ -97,6 +97,7 @@ import org.apache.doris.load.routineload.ErrorReason;
 import org.apache.doris.load.routineload.RoutineLoadJob;
 import org.apache.doris.load.routineload.RoutineLoadJob.JobState;
 import org.apache.doris.load.routineload.RoutineLoadManager;
+import org.apache.doris.master.CheckpointWorker;
 import org.apache.doris.master.MasterImpl;
 import org.apache.doris.meta.MetaContext;
 import org.apache.doris.mysql.privilege.AccessControllerManager;
@@ -175,6 +176,7 @@ import org.apache.doris.thrift.TFetchSchemaTableDataRequest;
 import org.apache.doris.thrift.TFetchSchemaTableDataResult;
 import org.apache.doris.thrift.TFetchSplitBatchRequest;
 import org.apache.doris.thrift.TFetchSplitBatchResult;
+import org.apache.doris.thrift.TFinishCheckpointRequest;
 import org.apache.doris.thrift.TFinishTaskRequest;
 import org.apache.doris.thrift.TFrontendPingFrontendRequest;
 import org.apache.doris.thrift.TFrontendPingFrontendResult;
@@ -272,6 +274,7 @@ import org.apache.doris.thrift.TShowVariableRequest;
 import org.apache.doris.thrift.TShowVariableResult;
 import org.apache.doris.thrift.TSnapshotLoaderReportRequest;
 import org.apache.doris.thrift.TSnapshotType;
+import org.apache.doris.thrift.TStartCheckpointRequest;
 import org.apache.doris.thrift.TStatus;
 import org.apache.doris.thrift.TStatusCode;
 import org.apache.doris.thrift.TStreamLoadMultiTablePutResult;
@@ -2356,6 +2359,29 @@ public class FrontendServiceImpl implements FrontendService.Iface {
     }
 
     @Override
+    public TStatus startCheckpoint(TStartCheckpointRequest request) {
+        Env env = Env.getServingEnv();
+        if (!acceptCheckpointRpc(env, request.getToken()) || env.isMaster()) {
+            return new TStatus(TStatusCode.CANCELLED);
+        }
+        return env.getCheckpointWorker().submit(request);
+    }
+
+    @Override
+    public TStatus finishCheckpoint(TFinishCheckpointRequest request) {
+        Env env = Env.getServingEnv();
+        if (!acceptCheckpointRpc(env, request.getToken()) || !env.isMaster() || env.getCheckpointer() == null) {
+            return new TStatus(TStatusCode.CANCELLED);
+        }
+        return env.getCheckpointer().finishCheckpoint(request);
+    }
+
+    private boolean acceptCheckpointRpc(Env env, String token) {
+        return env.getCheckpointWorker() != null && env.isReady()
+                && token != null && !token.isEmpty() && token.equals(env.getToken());
+    }
+
+    @Override
     public TFrontendPingFrontendResult ping(TFrontendPingFrontendRequest request) throws TException {
         boolean isReady = Env.getCurrentEnv().isReady();
         TFrontendPingFrontendResult result = new TFrontendPingFrontendResult();
@@ -2398,10 +2424,7 @@ public class FrontendServiceImpl implements FrontendService.Iface {
                 long replayedJournalId = Env.getCurrentEnv().getReplayedJournalId();
                 result.setMsg("success");
                 result.setReplayedJournalId(replayedJournalId);
-                Env serving = Env.getServingEnv();
-                if (serving.getCheckpointWorker() != null && !serving.isMaster()) {
-                    result.setCheckpointResources(serving.getCheckpointWorker().heartbeatResources());
-                }
+                result.setHeapUsedPercent(CheckpointWorker.heapUsedPercent());
                 result.setQueryPort(Config.query_port);
                 result.setRpcPort(Config.rpc_port);
                 result.setArrowFlightSqlPort(Config.arrow_flight_sql_port);

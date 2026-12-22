@@ -24,7 +24,7 @@ import org.apache.doris.common.util.NetUtils;
 import org.apache.doris.ha.FrontendNodeType;
 import org.apache.doris.httpv2.entity.ResponseEntityBuilder;
 import org.apache.doris.httpv2.rest.RestBaseController;
-import org.apache.doris.master.CheckpointTransfer;
+import org.apache.doris.master.CheckpointImage;
 import org.apache.doris.master.MetaHelper;
 import org.apache.doris.persist.MetaCleaner;
 import org.apache.doris.persist.Storage;
@@ -83,20 +83,6 @@ public class MetaService extends RestBaseController {
         }
     }
 
-    @RequestMapping(path = "/checkpoint", method = {RequestMethod.POST, RequestMethod.PUT})
-    public void checkpoint(HttpServletRequest request, HttpServletResponse response) throws IOException {
-        checkFromValidFe(request);
-        try {
-            CheckpointTransfer.serve(request, response);
-        } catch (Exception e) {
-            LOG.warn("Checkpoint request failed", e);
-            if (!response.isCommitted()) {
-                response.reset();
-                response.sendError(409);
-            }
-        }
-    }
-
     @RequestMapping(path = "/image", method = RequestMethod.GET)
     public Object image(HttpServletRequest request, HttpServletResponse response) {
         checkFromValidFe(request);
@@ -149,9 +135,6 @@ public class MetaService extends RestBaseController {
     @RequestMapping(path = "/put", method = RequestMethod.GET)
     public Object put(HttpServletRequest request, HttpServletResponse response) throws DdlException {
         checkFromValidFe(request);
-        if (Env.getServingEnv().getCheckpointWorker() != null) {
-            return ResponseEntityBuilder.badRequest("Checkpoint offload requires a signed image transfer");
-        }
 
         String clientHost = request.getHeader(Env.CLIENT_NODE_HOST_KEY);
         String clientPort = request.getHeader(Env.CLIENT_NODE_PORT_KEY);
@@ -173,7 +156,19 @@ public class MetaService extends RestBaseController {
             return ResponseEntityBuilder.badRequest("Miss version parameter");
         }
 
-        checkLongParam(versionStr);
+        long version = checkLongParam(versionStr);
+        Env env = Env.getServingEnv();
+        if (env.getCheckpointWorker() != null) {
+            try {
+                Frontend leader = env.checkFeExist(clientHost, Integer.parseInt(clientPort));
+                CheckpointImage.receive(env, leader, version, request, response);
+                new MetaCleaner(env.getImageDir()).clean();
+                return ResponseEntityBuilder.ok();
+            } catch (Exception e) {
+                LOG.warn("Cannot install checkpoint {}", version, e);
+                return ResponseEntityBuilder.internalError("Checkpoint installation failed");
+            }
+        }
         // request.getRemoteHost() may return proxy address
         String machine = request.getRemoteHost();
 
@@ -210,6 +205,15 @@ public class MetaService extends RestBaseController {
     public Object journal_id(HttpServletRequest request, HttpServletResponse response) throws DdlException {
         checkFromValidFe(request);
         long id = Env.getCurrentEnv().getReplayedJournalId();
+        Env env = Env.getServingEnv();
+        if (env.getCheckpointWorker() != null && env.isReady() && env.getCheckpointWorker().isIdle()) {
+            try {
+                long version = new Storage(env.getImageDir()).getLatestImageSeq();
+                response.setHeader("X-Checkpoint-Version", Long.toString(version));
+            } catch (IOException e) {
+                LOG.warn("Cannot read checkpoint version", e);
+            }
+        }
         response.setHeader("id", Long.toString(id));
         return ResponseEntityBuilder.ok();
     }

@@ -830,14 +830,6 @@ struct TDiskInfo {
     8: required string mountedOn
 }
 
-// Scheduling hints only. The worker validates its live state before replay.
-struct TCheckpointResources {
-    1: required i32 heapUsedPercent
-    2: required i64 usableBytes
-    3: required bool available // idle and below local resource limits
-    4: required i64 imageVersion
-}
-
 struct TFrontendPingFrontendResult {
     1: required TFrontendPingFrontendStatusCode status
     2: required string msg
@@ -849,7 +841,7 @@ struct TFrontendPingFrontendResult {
     8: optional list<TDiskInfo> diskInfos
     9: optional i64 processUUID
     10: optional i32 arrowFlightSqlPort
-    11: optional TCheckpointResources checkpointResources
+    11: optional double heapUsedPercent
 }
 
 struct TPropertyVal {
@@ -1800,7 +1792,33 @@ struct TSyncCloudTabletStatsRequest {
     1: optional binary tablet_stats_pb
 }
 
+struct TStartCheckpointRequest {
+    1: required i64 epoch
+    2: required i64 taskId
+    3: required string leader
+    4: required string worker
+    5: required i64 base
+    6: required i64 target
+    7: required i64 deadlineMs
+    8: required i32 clusterId
+    9: required i32 metaVersion
+    10: required string token
+}
+
+struct TFinishCheckpointRequest {
+    1: required i64 epoch
+    2: required i64 taskId
+    3: required string worker
+    4: required Status.TStatus status
+    5: required string token
+    6: optional i64 imageVersion
+    7: optional string sha256
+}
+
 service FrontendService {
+    Status.TStatus startCheckpoint(1: TStartCheckpointRequest request)
+    Status.TStatus finishCheckpoint(1: TFinishCheckpointRequest request)
+
     TGetDbsResult getDbNames(1: TGetDbsParams params)
     TGetTablesResult getTableNames(1: TGetTablesParams params)
     TDescribeTablesResult describeTables(1: TDescribeTablesParams params)

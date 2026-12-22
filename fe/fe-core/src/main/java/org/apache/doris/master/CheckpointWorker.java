@@ -23,70 +23,30 @@ import org.apache.doris.common.FeConstants;
 import org.apache.doris.common.util.MasterDaemon;
 import org.apache.doris.meta.MetaContext;
 import org.apache.doris.persist.EditLog;
+import org.apache.doris.persist.MetaCleaner;
 import org.apache.doris.persist.Storage;
-import org.apache.doris.persist.meta.MetaHeader;
 import org.apache.doris.qe.VariableMgr;
-import org.apache.doris.thrift.TCheckpointResources;
+import org.apache.doris.thrift.TFinishCheckpointRequest;
+import org.apache.doris.thrift.TStartCheckpointRequest;
+import org.apache.doris.thrift.TStatus;
+import org.apache.doris.thrift.TStatusCode;
 
-import org.apache.commons.codec.digest.DigestUtils;
 import org.apache.commons.io.FileUtils;
-import org.apache.commons.io.IOUtils;
 import org.apache.logging.log4j.LogManager;
 import org.apache.logging.log4j.Logger;
 
-import java.io.DataInputStream;
 import java.io.IOException;
-import java.io.InputStream;
+import java.io.UncheckedIOException;
 import java.nio.file.Files;
 import java.nio.file.Path;
 import java.nio.file.Paths;
-import java.util.concurrent.CompletableFuture;
-import java.util.concurrent.TimeUnit;
 
-import static org.apache.doris.master.CheckpointTask.require;
-
-/** One permanent checkpoint thread per FE. No publication or journal deletion on this thread. */
+/** The only thread allowed to create a checkpoint Env, including after promotion. */
 public final class CheckpointWorker extends MasterDaemon {
     private static final Logger LOG = LogManager.getLogger(CheckpointWorker.class);
-
-    private CheckpointTask active;
-    private CompletableFuture<Image> result;
-    private long epoch;
-    private long sequence;
-    private volatile TCheckpointResources diskSample;
-    private long nextSampleNanos;
-
-    // Keep filesystem I/O off the heartbeat RPC thread. Recheck live resources before replay.
-    private void sampleDisk() {
-        long now = System.nanoTime();
-        if (now - nextSampleNanos < 0 && nextSampleNanos != 0) {
-            return;
-        }
-        nextSampleNanos = now + TimeUnit.SECONDS.toNanos(Math.max(1, Config.heartbeat_interval_second));
-        if (Env.getServingEnv().isMaster()) {
-            return;
-        }
-        try {
-            String dir = Env.getServingEnv().getImageDir();
-            long usable = Files.getFileStore(Paths.get(dir)).getUsableSpace();
-            long version = new Storage(dir).getLatestImageSeq();
-            diskSample = new TCheckpointResources(0, usable, false, version);
-        } catch (IOException e) {
-            diskSample = null;
-            LOG.warn("Cannot sample checkpoint storage", e);
-        }
-    }
-
-    public TCheckpointResources heartbeatResources() {
-        TCheckpointResources sample = diskSample;
-        if (sample == null) {
-            return null;
-        }
-        int heap = heapPercent();
-        boolean available = isIdle() && heap < Config.metadata_checkpoint_memory_threshold
-                && sample.getUsableBytes() > Config.checkpoint_offload_min_free_mb * 1048576L;
-        return new TCheckpointResources(heap, sample.getUsableBytes(), available, sample.getImageVersion());
-    }
+    private volatile TStartCheckpointRequest active;
+    private long lastEpoch;
+    private long lastTaskId;
 
     public CheckpointWorker() {
         super("checkpointWorker", 100);
@@ -95,175 +55,160 @@ public final class CheckpointWorker extends MasterDaemon {
         setMetaContext(context);
     }
 
-    static final class Image implements AutoCloseable {
-        final long actual;
-        final Path path;
-        final String digest;
-
-        Image(Path path, long actual) throws IOException {
-            this.actual = actual;
-            this.path = path;
-            try (InputStream in = Files.newInputStream(path)) {
-                digest = DigestUtils.sha256Hex(in);
-            }
-        }
-
-        @Override
-        public void close() throws IOException {
-            FileUtils.deleteDirectory(path.getParent().toFile());
-        }
-    }
-
-    static final class ReplayFailure extends IOException {
-        ReplayFailure(Throwable cause) {
-            super("Checkpoint journal replay failed", cause);
-        }
-    }
-
-    public synchronized boolean isIdle() {
+    public boolean isIdle() {
         return active == null;
     }
 
-    // A peer must not acknowledge a new image while an earlier reader can still need old journals.
-    synchronized void reserve(CheckpointTask task) throws IOException {
-        require(active == null, "busy checkpoint worker");
-        require(task.epoch > epoch || (task.epoch == epoch && task.sequence > sequence), "duplicate task");
-        epoch = task.epoch;
-        sequence = task.sequence;
+    public static double heapUsedPercent() {
+        Runtime runtime = Runtime.getRuntime();
+        return 100.0 * (runtime.totalMemory() - runtime.freeMemory()) / runtime.maxMemory();
     }
 
-    Image submit(CheckpointTask task) throws Exception {
-        task.check(false);
-        CompletableFuture<Image> future = new CompletableFuture<>();
-        synchronized (this) {
-            reserve(task);
-            active = task;
-            result = future;
+    public synchronized TStatus submit(TStartCheckpointRequest task) {
+        if (!isIdle() || task.taskId <= 0 || task.epoch < lastEpoch
+                || (task.epoch == lastEpoch && task.taskId <= lastTaskId)) {
+            return new TStatus(TStatusCode.CANCELLED);
         }
         try {
-            return future.get(task.remaining(), TimeUnit.MILLISECONDS);
-        } catch (Exception e) {
-            // Ownership may have passed to the future just as the caller timed out.
-            if (!future.cancel(false) && !future.isCompletedExceptionally()) {
-                future.join().close();
-            }
-            if (e.getCause() instanceof ReplayFailure) {
-                throw (ReplayFailure) e.getCause();
-            }
-            throw e;
+            checkTask(Env.getServingEnv(), task);
+        } catch (IOException e) {
+            LOG.warn("Rejected checkpoint {}: {}", task.taskId, e.getMessage());
+            return new TStatus(TStatusCode.CANCELLED);
+        }
+        lastEpoch = task.epoch;
+        lastTaskId = task.taskId;
+        active = task;
+        return new TStatus(TStatusCode.OK);
+    }
+
+    private void checkTask(Env env, TStartCheckpointRequest task) throws IOException {
+        if (!env.getNodeName().equals(task.worker) || task.clusterId != env.getClusterId()
+                || task.metaVersion != FeConstants.meta_version || env.getFeByName(task.leader) == null
+                || task.base < 0 || task.target <= task.base || System.currentTimeMillis() >= task.deadlineMs) {
+            throw new IOException("Invalid or expired checkpoint " + task.taskId);
+        }
+        CheckpointImage.validateTerm(env, task.epoch, task.leader);
+        checkHeap(heapUsedPercent());
+    }
+
+    static void checkHeap(double used) throws IOException {
+        if (used >= Config.metadata_checkpoint_memory_threshold) {
+            throw new IOException("Checkpoint heap limit reached");
         }
     }
 
     @Override
     protected void runAfterCatalogReady() {
-        CheckpointTask task;
-        CompletableFuture<Image> future;
-        synchronized (this) {
-            task = active;
-            future = result;
-        }
+        TStartCheckpointRequest task = active;
         if (task == null) {
-            sampleDisk();
             return;
         }
+        Env env = Env.getServingEnv();
+        TFinishCheckpointRequest result = new TFinishCheckpointRequest(task.epoch, task.taskId, task.worker,
+                new TStatus(TStatusCode.INTERNAL_ERROR), env.getToken());
         try {
-            if (future.isCancelled()) {
-                return;
-            }
-            Image image = generate(task);
-            if (!future.complete(image)) {
-                image.close();
-            }
-        } catch (Throwable e) {
-            future.completeExceptionally(e);
+            CheckpointImage image = generate(env, task);
+            result.setImageVersion(image.version);
+            result.setSha256(image.sha256);
+            result.setStatus(new TStatus(TStatusCode.OK));
+        } catch (Exception e) {
+            LOG.warn("Failed checkpoint {} at epoch {}", task.taskId, task.epoch, e);
         } finally {
-            synchronized (this) {
-                active = null;
-                result = null;
-            }
+            active = null;
         }
-    }
-
-    static int heapPercent() {
-        Runtime jvm = Runtime.getRuntime();
-        long used = jvm.totalMemory() - jvm.freeMemory();
-        return (int) (used * 100 / jvm.maxMemory());
-    }
-
-    static void resources(Path dir) throws IOException {
-        require(heapPercent() < Config.metadata_checkpoint_memory_threshold, "heap pressure");
-        require(Files.getFileStore(dir).getUsableSpace() > Config.checkpoint_offload_min_free_mb * 1048576L,
-                "disk pressure");
-    }
-
-    private Image generate(CheckpointTask task) throws Exception {
-        Env serving = Env.getServingEnv();
-        require(Env.isOffloadReplay(), "wrong checkpoint thread");
-        task.check(false);
-        Path dir = Paths.get(serving.getImageDir());
-        resources(dir);
-        EditLog log = serving.getEditLog();
-        long min = log.getMinJournalId();
-        require(min > 0 && min <= task.base + 1 && log.getFinalizedJournalId() >= task.target
-                && (serving.isMaster() || serving.getReplayedJournalId() >= task.target), "journal unavailable");
-        Path stage = Files.createTempDirectory(dir, "offload-");
-        long pos = task.base;
-        Path image;
         try {
-            try {
-                VariableMgr.createDefaultSessionVariableForCkpt();
-                Env copy = Env.getCurrentEnv();
-                require(copy != serving, "serving env selected");
-                copy.setEditLog(log);
-                copy.loadImage(dir.toString());
-                require(copy.getReplayedJournalId() == task.base, "image base changed");
-
-                while (pos < task.target) {
-                    require(!result.isCancelled(), "cancelled checkpoint");
-                    task.check(false);
-                    resources(dir);
-                    pos += Math.min(1024, task.target - pos);
-                    try {
-                        copy.replayJournal(pos);
-                        require(copy.getReplayedJournalId() == pos, "incomplete replay");
-                    } catch (Exception e) {
-                        throw new ReplayFailure(e);
-                    }
-                    if (heapPercent() >= Config.checkpoint_offload_stop_heap_percent) {
-                        break;
-                    }
-                }
-                copy.postProcessAfterMetadataReplayed(false);
-                task.check(false);
-                resources(dir);
-                image = stage.resolve("image." + pos);
-                copy.saveImage(image.toFile(), pos);
-            } finally {
-                release();
+            if (task.worker.equals(task.leader)) {
+                env.getCheckpointer().finishCheckpoint(result);
+            } else {
+                CheckpointController.call(env.getFeByName(task.leader), client -> client.finishCheckpoint(result));
             }
-            resources(dir);
-            Files.copy(dir.resolve(Storage.VERSION_FILE), stage.resolve(Storage.VERSION_FILE));
-            try (DataInputStream in = new DataInputStream(Files.newInputStream(image))) {
-                IOUtils.skipFully(in, MetaHeader.read(image.toFile()).getEnd());
-                require(in.readInt() == FeConstants.meta_version && in.readLong() == pos, "invalid header");
-            }
-            task.check(false);
-            try {
-                VariableMgr.createDefaultSessionVariableForCkpt();
-                Env verify = Env.getCurrentEnv();
-                require(verify != serving, "serving env selected");
-                verify.loadImage(stage.toString());
-                require(verify.getReplayedJournalId() == pos, "invalid image");
-            } finally {
-                release();
-            }
-            Image verified = new Image(image, pos);
-            task.check(false);
-            return verified;
-        } catch (Throwable e) {
-            FileUtils.deleteDirectory(stage.toFile());
-            throw e;
+        } catch (Exception e) {
+            LOG.warn("Cannot report checkpoint {}", task.taskId, e);
         }
+    }
+
+    private CheckpointImage generate(Env env, TStartCheckpointRequest task) throws Exception {
+        if (!Env.isOffloadReplay()) {
+            throw new IllegalStateException("Wrong checkpoint thread");
+        }
+        checkTask(env, task);
+        Path dir = Paths.get(env.getImageDir());
+        Storage storage = new Storage(dir.toString());
+        long local = storage.getLatestImageSeq();
+        if (local == task.target) {
+            return verify(env, task, dir, local);
+        }
+        EditLog log = env.getEditLog();
+        long min = log.getMinJournalId();
+        if (local > task.target || min <= 0 || min > local + 1 || log.getFinalizedJournalId() < task.target) {
+            throw new IOException("Journal does not cover checkpoint range");
+        }
+        if (dir.toFile().getUsableSpace() <= Config.checkpoint_offload_min_free_mb * 1048576L) {
+            throw new IOException("Insufficient checkpoint disk space");
+        }
+        Path stage = Files.createTempDirectory(dir, "checkpoint-");
+        try {
+            Files.copy(dir.resolve(Storage.VERSION_FILE), stage.resolve(Storage.VERSION_FILE));
+            long version = replayAndSave(env, task, stage, local);
+            CheckpointImage image = verify(env, task, stage, version);
+            CheckpointImage.publish(stage.resolve("image." + version), version, local, () -> checkTask(env, task));
+            new MetaCleaner(env.getImageDir()).clean();
+            return image;
+        } finally {
+            FileUtils.deleteDirectory(stage.toFile());
+        }
+    }
+
+    private long replayAndSave(Env env, TStartCheckpointRequest task, Path stage, long local) throws Exception {
+        try {
+            VariableMgr.createDefaultSessionVariableForCkpt();
+            Env copy = Env.getCurrentEnv();
+            copy.setEditLog(env.getEditLog());
+            copy.loadImage(env.getImageDir());
+            if (copy.getReplayedJournalId() != local) {
+                throw new IOException("Checkpoint base changed");
+            }
+            checkTask(env, task);
+            copy.replayJournal(task.target, () -> {
+                try {
+                    checkTask(env, task);
+                } catch (IOException e) {
+                    throw new UncheckedIOException(e);
+                }
+                return shouldStop(heapUsedPercent());
+            });
+            long version = copy.getReplayedJournalId();
+            if (version <= task.base || version > task.target) {
+                throw new IOException("No checkpoint progress beyond " + task.base);
+            }
+            checkTask(env, task);
+            copy.postProcessAfterMetadataReplayed(false);
+            checkTask(env, task);
+            copy.saveImage(stage.resolve("image." + version).toFile(), version);
+            return version;
+        } finally {
+            release();
+        }
+    }
+
+    static boolean shouldStop(double used) {
+        int limit = Config.checkpoint_offload_stop_heap_percent;
+        return limit > 0 && used >= limit;
+    }
+
+    private CheckpointImage verify(Env env, TStartCheckpointRequest task, Path dir, long version) throws Exception {
+        checkTask(env, task);
+        try {
+            VariableMgr.createDefaultSessionVariableForCkpt();
+            Env verify = Env.getCurrentEnv();
+            verify.loadImage(dir.toString());
+            if (verify.getReplayedJournalId() != version) {
+                throw new IOException("Unexpected reloaded image version");
+            }
+        } finally {
+            release();
+        }
+        return new CheckpointImage(version, CheckpointImage.digest(dir.resolve("image." + version)));
     }
 
     private void release() {

@@ -44,6 +44,8 @@ import org.apache.doris.persist.MetaCleaner;
 import org.apache.doris.persist.Storage;
 import org.apache.doris.qe.VariableMgr;
 import org.apache.doris.system.Frontend;
+import org.apache.doris.thrift.TFinishCheckpointRequest;
+import org.apache.doris.thrift.TStatus;
 
 import com.google.common.base.Strings;
 import org.apache.logging.log4j.LogManager;
@@ -76,6 +78,10 @@ public class Checkpoint extends MasterDaemon {
         super("leaderCheckpointer", FeConstants.checkpoint_interval_second * 1000L);
         this.imageDir = Env.getServingEnv().getImageDir();
         this.editLog = editLog;
+    }
+
+    public TStatus finishCheckpoint(TFinishCheckpointRequest result) {
+        return controller.finishCheckpoint(result);
     }
 
     public static class NullOutputStream extends OutputStream {
