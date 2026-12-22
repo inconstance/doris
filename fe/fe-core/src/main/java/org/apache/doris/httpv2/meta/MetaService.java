@@ -107,7 +107,8 @@ public class MetaService extends RestBaseController {
 
         try {
             // The offload caller already has the expected SHA-256 from the control plane.
-            if ("sha256".equals(request.getParameter("checksum"))) {
+            if (Env.getServingEnv().getCheckpointWorker() != null
+                    && request.getHeader(MetaHelper.IMAGE_SHA256) != null) {
                 response.setHeader(MetaHelper.X_IMAGE_SIZE, Long.toString(imageFile.length()));
                 getFile(request, response, imageFile, imageFile.getName());
             } else {
@@ -169,9 +170,8 @@ public class MetaService extends RestBaseController {
         if (env.getCheckpointWorker() != null) {
             try {
                 Frontend leader = env.checkFeExist(clientHost, Integer.parseInt(clientPort));
-                installCheckpointImage(env, leader, version, request, response);
-                new MetaCleaner(env.getImageDir()).clean();
-                return ResponseEntityBuilder.ok();
+                installCheckpointImage(env, leader, version, request);
+                return ResponseEntityBuilder.ok(Long.toString(version));
             } catch (Exception e) {
                 LOG.warn("Cannot install checkpoint {}", version, e);
                 return ResponseEntityBuilder.internalError("Checkpoint installation failed");
@@ -210,7 +210,7 @@ public class MetaService extends RestBaseController {
     }
 
     private void installCheckpointImage(Env env, Frontend leader, long version,
-            HttpServletRequest request, HttpServletResponse response) throws IOException {
+            HttpServletRequest request) throws IOException {
         long epoch = Long.parseLong(request.getHeader(MetaHelper.CHECKPOINT_EPOCH));
         String digest = request.getHeader(MetaHelper.IMAGE_SHA256);
         String signature = request.getHeader(MetaHelper.PUT_SIGNATURE);
@@ -224,26 +224,20 @@ public class MetaService extends RestBaseController {
                 expected.getBytes(StandardCharsets.US_ASCII))) {
             throw new IOException("Invalid checkpoint installation signature");
         }
-        if (version <= 0 || version > env.getMaxJournalId() || !env.getCheckpointWorker().isIdle()) {
+        // Never open JE databases on the HTTP thread. A lagging member can retry next round.
+        if (version <= 0 || version > env.getReplayedJournalId() || !env.getCheckpointWorker().isIdle()) {
             throw new IOException("Peer not ready to install checkpoint " + version);
         }
-        MetaHelper.downloadImage(env, leader, version, digest, () -> BDBHA.checkCheckpointEpoch(env, epoch, name));
-        response.setHeader(MetaHelper.INSTALLED_IMAGE, Long.toString(version));
+        if (MetaHelper.downloadImage(env, leader, version, digest,
+                () -> BDBHA.checkCheckpointEpoch(env, epoch, name))) {
+            new MetaCleaner(env.getImageDir()).clean();
+        }
     }
 
     @RequestMapping(path = "/journal_id", method = RequestMethod.GET)
     public Object journal_id(HttpServletRequest request, HttpServletResponse response) throws DdlException {
         checkFromValidFe(request);
         long id = Env.getCurrentEnv().getReplayedJournalId();
-        Env env = Env.getServingEnv();
-        if (env.getCheckpointWorker() != null && env.isReady() && env.getCheckpointWorker().isIdle()) {
-            try {
-                long version = new Storage(env.getImageDir()).getLatestImageSeq();
-                response.setHeader("X-Checkpoint-Version", Long.toString(version));
-            } catch (IOException e) {
-                LOG.warn("Cannot read checkpoint version", e);
-            }
-        }
         response.setHeader("id", Long.toString(id));
         return ResponseEntityBuilder.ok();
     }

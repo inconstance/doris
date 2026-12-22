@@ -50,6 +50,8 @@ final class CheckpointController {
     private static final Logger LOG = LogManager.getLogger(CheckpointController.class);
     private final Map<String, Long> lastFailedTime = new HashMap<>();
     private long nextTaskId;
+    private long digestVersion;
+    private String imageDigest;
     private volatile Attempt pending;
 
     void runCheckpoint(ReentrantReadWriteLock backupLock) throws Exception {
@@ -58,23 +60,24 @@ final class CheckpointController {
         BDBHA.checkCheckpointEpoch(env, epoch, env.getNodeName());
         long base = new Storage(env.getImageDir()).getLatestImageSeq();
         long finalized = env.getEditLog().getFinalizedJournalId();
-        TFinishCheckpointRequest created = null;
         if (finalized > base) {
             long target = checkpointTarget(base, finalized, Config.checkpoint_offload_max_entries);
-            created = createImage(env, epoch, base, target);
+            createImage(env, epoch, base, target);
         }
 
         // A failed attempt may still have installed an image before losing the callback.
         BDBHA.checkCheckpointEpoch(env, epoch, env.getNodeName());
         Storage storage = new Storage(env.getImageDir());
-        long version = storage.getLatestImageSeq();
+        long version = storage.getDurableImageSeq();
         if (version == 0) {
             return;
         }
         List<Frontend> members = env.getFrontends(null);
-        String digest = created != null && created.imageVersion == version ? created.sha256 : null;
-        long minReplayed = pushImage(env, epoch, storage, members, digest);
-        long deleteVersion = Math.min(version, Math.min(storage.getLatestValidatedImageSeq(), minReplayed));
+        long deleteVersion = 0;
+        if (pushImage(env, epoch, storage, members)) {
+            long minReplayed = getMinReplayedJournalId(env, members, version);
+            deleteVersion = Math.min(storage.getLatestValidatedImageSeq(), minReplayed);
+        }
 
         // A backup reads both the image and the journals. Network I/O must finish before taking this lock.
         backupLock.writeLock().lock();
@@ -93,12 +96,12 @@ final class CheckpointController {
         return limit > 0 && finalized - base > limit ? base + limit : finalized;
     }
 
-    private TFinishCheckpointRequest createImage(Env env, long epoch, long base, long target)
+    private void createImage(Env env, long epoch, long base, long target)
             throws IOException, InterruptedException {
         Attempt attempt = selectWorker(env, epoch, base, target);
         if (attempt == null) {
             LOG.warn("No worker accepted checkpoint {}", target);
-            return null;
+            return;
         }
         TStartCheckpointRequest task = attempt.task;
         try {
@@ -109,14 +112,12 @@ final class CheckpointController {
             lastFailedTime.clear();
             LOG.info("Checkpoint {} on {} advanced {} to {} (target {})",
                     task.taskId, task.worker, base, result.imageVersion, target);
-            return result;
         } catch (InterruptedException e) {
             Thread.currentThread().interrupt();
             throw e;
         } catch (Exception e) {
             lastFailedTime.put(task.worker, System.currentTimeMillis());
             LOG.warn("Checkpoint {} on {} failed", task.taskId, task.worker, e);
-            return null;
         } finally {
             pending = null;
         }
@@ -138,7 +139,9 @@ final class CheckpointController {
                     return pending;
                 }
             } catch (Exception e) {
-                LOG.warn("Cannot submit checkpoint {} to {}", task.taskId, task.worker, e);
+                // A lost reply does not mean rejection. Keep the original callback and deadline.
+                LOG.warn("Unknown acceptance of checkpoint {} on {}", task.taskId, task.worker, e);
+                return pending;
             }
             pending = null;
         }
@@ -184,34 +187,51 @@ final class CheckpointController {
         if (worker == null) {
             throw new IOException("Worker removed before download");
         }
-        MetaHelper.downloadImage(env, worker, result.imageVersion, result.sha256, () -> attempt.checkLeadership(env));
+        // Independently created images at the same position can have different bytes.
+        if (MetaHelper.downloadImage(env, worker, result.imageVersion, result.sha256,
+                () -> attempt.checkLeadership(env))) {
+            imageDigest = result.sha256;
+            digestVersion = result.imageVersion;
+        }
     }
 
-    // A pre-install replay position is conservative: installing an image never advances serving replay.
-    private long pushImage(Env env, long epoch, Storage storage, List<Frontend> members, String digest)
-            throws IOException {
+    private boolean pushImage(Env env, long epoch, Storage storage, List<Frontend> members) throws IOException {
         long version = storage.getLatestImageSeq();
-        long minReplayed = version;
+        boolean allInstalled = true;
         for (Frontend peer : members) {
             if (peer.getNodeName().equals(env.getNodeName())) {
                 continue;
             }
+            // Formal images are immutable. Only cache the digest, never a peer's acknowledgement.
+            if (digestVersion != version) {
+                imageDigest = MetaHelper.imageDigest(storage.getImageFile(version).toPath());
+                digestVersion = version;
+            }
             BDBHA.checkCheckpointEpoch(env, epoch, env.getNodeName());
             try {
-                MetaHelper.ImageProgress progress = MetaHelper.getJournalProgress(peer);
-                if (progress.installed < version) {
-                    if (digest == null) {
-                        digest = MetaHelper.imageDigest(storage.getImageFile(version).toPath());
-                    }
-                    MetaHelper.pushImage(env, peer, epoch, version, digest);
-                }
-                minReplayed = Math.min(minReplayed, progress.replayed);
+                MetaHelper.pushImage(env, peer, epoch, version, imageDigest);
             } catch (IOException e) {
-                LOG.warn("Cannot confirm image {} on {}, retaining journals", version, peer.getNodeName(), e);
-                minReplayed = 0;
+                LOG.warn("Cannot confirm image {} on {}", version, peer.getNodeName(), e);
+                allInstalled = false;
             }
         }
-        return minReplayed;
+        return allInstalled;
+    }
+
+    private long getMinReplayedJournalId(Env env, List<Frontend> members, long version) {
+        long minimum = version;
+        for (Frontend peer : members) {
+            if (peer.getNodeName().equals(env.getNodeName())) {
+                continue;
+            }
+            try {
+                minimum = Math.min(minimum, MetaHelper.getReplayedJournalId(peer));
+            } catch (IOException e) {
+                LOG.warn("Cannot read replay position from {}", peer.getNodeName(), e);
+                return 0;
+            }
+        }
+        return minimum;
     }
 
     private void deleteOldJournals(Env env, long epoch, List<Frontend> members, long deleteVersion) {
@@ -235,10 +255,14 @@ final class CheckpointController {
                     || System.currentTimeMillis() >= task.deadlineMs) {
                 return false;
             }
-            if (result.status.getStatusCode() == TStatusCode.OK
-                    && (result.imageVersion <= task.base || result.imageVersion > task.target
-                    || result.sha256 == null || !result.sha256.matches("[0-9a-f]{64}"))) {
-                return false;
+            if (result.status.getStatusCode() == TStatusCode.OK) {
+                if (result.imageVersion <= task.base || result.imageVersion > task.target) {
+                    return false;
+                }
+                if (!task.worker.equals(task.leader)
+                        && (!result.isSetSha256() || !result.sha256.matches("[0-9a-f]{64}"))) {
+                    return false;
+                }
             }
             return completion.complete(result);
         }

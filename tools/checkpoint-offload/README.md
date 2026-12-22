@@ -11,13 +11,14 @@ FE network. The existing FE RPC and HTTP transports do not add encryption here.
    finalized journal position. Candidates with no failures go first, followed by
    older failures before newer ones. Ties use ascending heap usage from ping.
    Follower and observer have equal priority. The leader ranks last within a tie.
-   Rejection allows another candidate. Once accepted, an attempt that fails is
-   retried next round. Success clears the failure history.
+   Only explicit rejection allows another candidate. A lost start reply
+   leaves the attempt waiting for its callback until the original deadline. A failed
+   attempt is retried next round. Success clears the failure history.
 2. startCheckpoint admits a single attempt and returns immediately. The same worker
    thread owns the checkpoint Env across role changes. It checks the JE epoch and master,
    replays one cursor, saves to a private directory and reloads in a fresh Env.
 3. After local publication, finishCheckpoint reports epoch, task ID, worker, actual
-   position and SHA-256. The controller registers the attempt before sending the RPC.
+   position and, for remote work, SHA-256. The controller registers the attempt before sending the RPC.
    An expired or mismatched result cannot satisfy the current wait.
 4. The leader pulls the verified version via /image. Receivers check size, digest,
    header and footer structure, force the file, recheck authority and base, rename
@@ -25,12 +26,16 @@ FE network. The existing FE RPC and HTTP transports do not add encryption here.
    A node already at that version need not reproduce identical bytes.
    Offload transfers verify SHA-256 while writing, with a 30 MiB/s read limit.
    The signed /put request binds the leader, recipient, epoch, version and digest.
-5. Every round, including idle rounds, /journal_id reports current replay progress
-   and installed version. Lagging peers pull through /put. An unavailable, busy or
-   incompatible member defers journal deletion. Under the backup and membership
-   locks, recheck term and membership before deleting complete segments through
+5. Every round, /put confirms the requested version in the Doris response body.
+   A peer behind that version rejects the request for this round. It downloads only
+   missing images and syncs the directory before confirming an existing image,
+   including after a failed sync following rename. The leader reuses only the digest
+   of its immutable file. Once all peers confirm, it reads live progress through
+   /journal_id. An unavailable or busy member defers journal deletion. The leader
+   rechecks term and membership under the backup and membership locks before
+   deleting complete segments through
    the minimum of the leader's previous image and the members' replay positions.
-   No acknowledgement survives the round. A failed distribution does not roll back
+   No peer acknowledgement survives the round. A failed distribution does not roll back
    the image or block the next generation.
 
 ## Controls and limits

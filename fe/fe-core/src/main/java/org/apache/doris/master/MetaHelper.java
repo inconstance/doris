@@ -22,13 +22,14 @@ import org.apache.doris.common.Config;
 import org.apache.doris.common.io.IOUtils;
 import org.apache.doris.common.util.HttpURLUtil;
 import org.apache.doris.common.util.NetUtils;
-import org.apache.doris.ha.BDBHA;
 import org.apache.doris.httpv2.entity.ResponseBody;
+import org.apache.doris.httpv2.rest.RestApiStatusCode;
 import org.apache.doris.httpv2.rest.manager.HttpUtils;
 import org.apache.doris.persist.Storage;
 import org.apache.doris.persist.gson.GsonUtils;
 import org.apache.doris.system.Frontend;
 
+import com.google.gson.JsonParseException;
 import org.apache.commons.codec.binary.Hex;
 import org.apache.commons.codec.digest.DigestUtils;
 import org.apache.commons.codec.digest.HmacAlgorithms;
@@ -63,7 +64,6 @@ public class MetaHelper {
     public static final String CHECKPOINT_EPOCH = "X-Checkpoint-Epoch";
     public static final String IMAGE_SHA256 = "X-Checkpoint-SHA256";
     public static final String PUT_SIGNATURE = "X-Checkpoint-Signature";
-    public static final String INSTALLED_IMAGE = "X-Checkpoint-Installed";
 
     private static final int BUFFER_BYTES = 8 * 1024;
     private static final int CHECKPOINT_LIMIT_BYTES = 30 * 1024 * 1024;
@@ -189,6 +189,7 @@ public class MetaHelper {
             conn.setReadTimeout(timeout);
 
             if (expectedDigest != null) {
+                conn.setRequestProperty(IMAGE_SHA256, expectedDigest);
                 conn.setInstanceFollowRedirects(false);
             }
             // Get image size
@@ -248,48 +249,39 @@ public class MetaHelper {
         return "http://" + NetUtils.getHostPortInAccessibleFormat(fe.getHost(), Config.http_port);
     }
 
-    public static void downloadImage(Env env, Frontend source, long version, String sha256,
+    public static boolean downloadImage(Env env, Frontend source, long version, String sha256,
             Storage.PublicationGuard guard) throws IOException {
         Storage storage = new Storage(env.getImageDir());
         long base = storage.getLatestImageSeq();
         if (base >= version) {
             guard.beforePublish();
-            return;
+            storage.getDurableImageSeq();
+            return false;
         }
         Path temp = Files.createTempDirectory(Paths.get(env.getImageDir()).toRealPath(), "download-");
         Path file = temp.resolve("image." + version);
         try {
-            getRemoteFile(imageEndpoint(source) + "/image?checksum=sha256&version=" + version,
+            getRemoteFile(imageEndpoint(source) + "/image?version=" + version,
                     Config.sync_image_timeout_second * 1000, file.toFile(), sha256);
             Storage.publishImage(file, version, base, guard);
+            return true;
         } finally {
             Files.deleteIfExists(file);
             Files.deleteIfExists(temp);
         }
     }
 
-    static final class ImageProgress {
-        final long installed;
-        final long replayed;
-
-        ImageProgress(long installed, long replayed) {
-            this.installed = installed;
-            this.replayed = replayed;
-        }
-    }
-
-    static ImageProgress getJournalProgress(Frontend peer) throws IOException {
+    static long getReplayedJournalId(Frontend peer) throws IOException {
         HttpURLConnection conn = HttpURLUtil.getConnectionWithNodeIdent(imageEndpoint(peer) + "/journal_id");
         try {
             conn.setConnectTimeout(3000);
             conn.setReadTimeout(3000);
             conn.setInstanceFollowRedirects(false);
-            long installed = conn.getHeaderFieldLong("X-Checkpoint-Version", -1);
             long replayed = conn.getHeaderFieldLong("id", -1);
-            if (conn.getResponseCode() != 200 || installed < 0 || replayed < 0) {
+            if (conn.getResponseCode() != 200 || replayed < 0) {
                 throw new IOException("Peer has no confirmed checkpoint progress");
             }
-            return new ImageProgress(installed, replayed);
+            return replayed;
         } finally {
             conn.disconnect();
         }
@@ -303,7 +295,6 @@ public class MetaHelper {
     }
 
     static void pushImage(Env env, Frontend peer, long epoch, long version, String sha256) throws IOException {
-        BDBHA.checkCheckpointEpoch(env, epoch, env.getNodeName());
         HttpURLConnection conn = HttpURLUtil.getConnectionWithNodeIdent(imageEndpoint(peer)
                 + "/put?port=" + Config.http_port + "&version=" + version);
         try {
@@ -314,9 +305,16 @@ public class MetaHelper {
             conn.setRequestProperty(IMAGE_SHA256, sha256);
             conn.setRequestProperty(PUT_SIGNATURE,
                     signImagePush(env, env.getNodeName(), peer.getNodeName(), epoch, version, sha256));
-            if (conn.getResponseCode() != 200 || !Long.toString(version).equals(conn.getHeaderField(INSTALLED_IMAGE))) {
+            if (conn.getResponseCode() != HttpURLConnection.HTTP_OK) {
+                throw new IOException("Image installation failed on " + peer.getNodeName());
+            }
+            ResponseBody<?> response = parseResponse(getResponse(conn), Object.class);
+            if (response == null || response.getCode() != RestApiStatusCode.OK.code
+                    || !Long.toString(version).equals(response.getData())) {
                 throw new IOException("Image installation not confirmed by " + peer.getNodeName());
             }
+        } catch (JsonParseException e) {
+            throw new IOException("Invalid installation response from " + peer.getNodeName(), e);
         } finally {
             conn.disconnect();
         }

@@ -28,6 +28,8 @@ import org.apache.doris.common.lock.MonitoredReentrantLock;
 import org.apache.doris.common.util.HttpURLUtil;
 import org.apache.doris.ha.BDBHA;
 import org.apache.doris.ha.FrontendNodeType;
+import org.apache.doris.httpv2.entity.ResponseBody;
+import org.apache.doris.httpv2.meta.MetaService;
 import org.apache.doris.journal.JournalCursor;
 import org.apache.doris.journal.JournalEntity;
 import org.apache.doris.journal.bdbje.BDBEnvironment;
@@ -56,6 +58,8 @@ import com.sleepycat.je.DatabaseConfig;
 import com.sleepycat.je.DatabaseEntry;
 import com.sleepycat.je.Environment;
 import com.sleepycat.je.EnvironmentConfig;
+import jakarta.servlet.http.HttpServletRequest;
+import jakarta.servlet.http.HttpServletResponse;
 import org.apache.commons.codec.digest.DigestUtils;
 import org.apache.thrift.TDeserializer;
 import org.apache.thrift.TSerializer;
@@ -65,6 +69,7 @@ import org.junit.jupiter.api.io.TempDir;
 import org.mockito.MockedConstruction;
 import org.mockito.MockedStatic;
 import org.mockito.Mockito;
+import org.springframework.http.ResponseEntity;
 
 import java.io.ByteArrayInputStream;
 import java.io.DataOutputStream;
@@ -72,6 +77,8 @@ import java.io.File;
 import java.io.IOException;
 import java.lang.reflect.Field;
 import java.net.HttpURLConnection;
+import java.nio.channels.FileChannel;
+import java.nio.charset.StandardCharsets;
 import java.nio.file.Files;
 import java.nio.file.Path;
 import java.nio.file.StandardOpenOption;
@@ -247,6 +254,79 @@ class CheckpointOffloadTest {
         Assertions.assertTrue(Files.exists(dir.resolve("image.10")));
     }
 
+    private ByteArrayInputStream installationResponse(int code, long version) {
+        String body = String.format("{\"code\":%d,\"data\":\"%d\"}", code, version);
+        return new ByteArrayInputStream(body.getBytes(StandardCharsets.UTF_8));
+    }
+
+    @Test
+    void failedDirectorySyncRequiresConfirmationOnRetry(@TempDir Path dir) throws Exception {
+        Path file = Files.createTempDirectory(dir, "stage").resolve("image.10");
+        writeImage(file);
+        Env env = Mockito.mock(Env.class);
+        Mockito.when(env.getImageDir()).thenReturn(dir.toString());
+        FileChannel directory = Mockito.mock(FileChannel.class);
+        Mockito.doThrow(new IOException("directory sync failed")).when(directory).force(true);
+        try (MockedStatic<FileChannel> channels = Mockito.mockStatic(FileChannel.class, Mockito.CALLS_REAL_METHODS)) {
+            channels.when(() -> FileChannel.open(dir, StandardOpenOption.READ)).thenReturn(directory);
+            Assertions.assertThrows(IOException.class, () -> Storage.publishImage(file, 10, 0, () -> { }));
+            Assertions.assertTrue(Files.exists(dir.resolve("image.10")));
+            Assertions.assertThrows(IOException.class, () -> new Storage(dir.toString()).getDurableImageSeq());
+            Assertions.assertThrows(IOException.class, () -> MetaHelper.downloadImage(env, null, 10, null, () -> { }));
+        }
+        Assertions.assertEquals(10, new Storage(dir.toString()).getDurableImageSeq());
+        Assertions.assertFalse(MetaHelper.downloadImage(env, null, 10, null, () -> { }));
+    }
+
+    @Test
+    void httpInstallationUsesServingProgressWithoutOpeningJe(@TempDir Path dir) throws Exception {
+        Path image = Files.createFile(dir.resolve("image.10"));
+        Env env = Mockito.mock(Env.class);
+        BDBHA ha = Mockito.mock(BDBHA.class);
+        Mockito.when(env.getImageDir()).thenReturn(dir.toString());
+        Mockito.when(env.getToken()).thenReturn("test");
+        Mockito.when(env.getNodeName()).thenReturn("peer");
+        Mockito.when(env.getHaProtocol()).thenReturn(ha);
+        Mockito.when(env.isReady()).thenReturn(true);
+        Mockito.when(ha.matchesCheckpointTerm(5, "leader")).thenReturn(true);
+        Frontend leader = new Frontend(FrontendNodeType.FOLLOWER, "leader", "localhost", 10);
+        Mockito.when(env.checkFeExist("localhost", 10)).thenReturn(leader);
+        HttpServletRequest request = Mockito.mock(HttpServletRequest.class);
+        HttpServletResponse response = Mockito.mock(HttpServletResponse.class);
+        Mockito.when(request.getHeader(Env.CLIENT_NODE_HOST_KEY)).thenReturn("localhost");
+        Mockito.when(request.getHeader(Env.CLIENT_NODE_PORT_KEY)).thenReturn("10");
+        Mockito.when(request.getParameter("port")).thenReturn("8030");
+        Mockito.when(request.getParameter("version")).thenReturn("10");
+        Mockito.when(request.getParameter("checksum")).thenReturn("sha256");
+        String digest = DigestUtils.sha256Hex("image");
+        Mockito.when(request.getHeader(MetaHelper.IMAGE_SHA256)).thenReturn(digest);
+        Mockito.when(request.getHeader(MetaHelper.CHECKPOINT_EPOCH)).thenReturn("5");
+        String signature = MetaHelper.signImagePush(env, "leader", "peer", 5, 10, digest);
+        Mockito.when(request.getHeader(MetaHelper.PUT_SIGNATURE)).thenReturn("invalid", signature);
+        try (MockedStatic<Env> serving = Mockito.mockStatic(Env.class)) {
+            serving.when(Env::getServingEnv).thenReturn(env);
+            serving.when(Env::getCurrentEnv).thenReturn(env);
+            MetaService service = Mockito.spy(new MetaService());
+            Mockito.doNothing().when(service).getFile(Mockito.any(), Mockito.any(), Mockito.any(), Mockito.any());
+            service.image(request, response);
+            Mockito.verify(response).setHeader(MetaHelper.X_IMAGE_MD5, DigestUtils.md5Hex(""));
+            CheckpointWorker worker = Mockito.mock(CheckpointWorker.class);
+            Mockito.when(env.getCheckpointWorker()).thenReturn(worker);
+            Mockito.when(worker.isIdle()).thenReturn(true);
+            Mockito.when(env.getReplayedJournalId()).thenReturn(9L, 10L);
+            Assertions.assertNotEquals(0, putResponse(service, request, response).getCode());
+            Assertions.assertNotEquals(0, putResponse(service, request, response).getCode());
+            Assertions.assertEquals("10", putResponse(service, request, response).getData());
+            Mockito.verify(env, Mockito.never()).getMaxJournalId();
+            Assertions.assertTrue(Files.exists(image));
+        }
+    }
+
+    private ResponseBody<?> putResponse(MetaService service, HttpServletRequest request, HttpServletResponse response)
+            throws Exception {
+        return (ResponseBody<?>) ((ResponseEntity<?>) service.put(request, response)).getBody();
+    }
+
     private void writeImage(Path file) throws IOException {
         MetaHeader.write(file.toFile());
         try (DataOutputStream out = new DataOutputStream(Files.newOutputStream(file, StandardOpenOption.APPEND))) {
@@ -292,22 +372,29 @@ class CheckpointOffloadTest {
             TFinishCheckpointRequest finish = result(10);
             attempts.add(task.worker);
             Assertions.assertEquals(attempts.size(), task.taskId);
+            if (task.taskId == 1) {
+                task.deadlineMs = 1;
+                throw new org.apache.thrift.TException("lost response without callback");
+            }
             if (task.worker.equals("backup")) {
                 return new TStatus(TStatusCode.CANCELLED);
             }
             finish.setTaskId(task.taskId);
-            if (task.taskId == 1) {
+            if (task.taskId == 3) {
                 finish.setStatus(new TStatus(TStatusCode.INTERNAL_ERROR));
             }
             finish.setSha256(DigestUtils.sha256Hex(bytes));
             Assertions.assertEquals(TStatusCode.OK, controller.finishCheckpoint(finish).getStatusCode());
-            return new TStatus(TStatusCode.OK);
+            // The worker can finish even before the start RPC loses its response.
+            throw new org.apache.thrift.TException("lost start response");
         });
         HttpURLConnection conn = Mockito.mock(HttpURLConnection.class);
         Mockito.when(conn.getHeaderField(MetaHelper.X_IMAGE_SIZE)).thenReturn(String.valueOf(bytes.length));
         Mockito.when(conn.getInputStream()).thenReturn(new ByteArrayInputStream(bytes));
         Mockito.when(conn.getResponseCode()).thenReturn(200);
-        Mockito.when(conn.getHeaderFieldLong("X-Checkpoint-Version", -1)).thenReturn(10L);
+        HttpURLConnection push = Mockito.mock(HttpURLConnection.class);
+        Mockito.when(push.getResponseCode()).thenReturn(200);
+        Mockito.when(push.getInputStream()).thenAnswer(call -> installationResponse(0, 10));
         Mockito.when(conn.getHeaderFieldLong("id", -1)).thenReturn(20L);
         GenericPool<FrontendService.Client> original = ClientPool.frontendPool;
         try (MockedStatic<Env> serving = Mockito.mockStatic(Env.class);
@@ -316,11 +403,15 @@ class CheckpointOffloadTest {
             Mockito.when(ClientPool.frontendPool.borrowObject(Mockito.any())).thenReturn(client);
             serving.when(Env::getServingEnv).thenReturn(env);
             http.when(() -> HttpURLUtil.getConnectionWithNodeIdent(Mockito.anyString())).thenReturn(conn);
+            http.when(() -> HttpURLUtil.getConnectionWithNodeIdent(Mockito.contains("/put?"))).thenReturn(push);
             controller.runCheckpoint(new ReentrantReadWriteLock());
             Assertions.assertEquals(Collections.singletonList("peer"), attempts);
             Assertions.assertFalse(Files.exists(dir.resolve("image.10")));
             controller.runCheckpoint(new ReentrantReadWriteLock());
             Assertions.assertEquals(Arrays.asList("peer", "backup", "peer"), attempts);
+            Assertions.assertFalse(Files.exists(dir.resolve("image.10")));
+            controller.runCheckpoint(new ReentrantReadWriteLock());
+            Assertions.assertEquals(Arrays.asList("peer", "backup", "peer", "backup", "peer"), attempts);
             List<Frontend> ordered = env.getFrontends(null);
             controller.orderWorkers(ordered, "leader");
             Assertions.assertSame(peer, ordered.get(0));
@@ -328,6 +419,8 @@ class CheckpointOffloadTest {
             Assertions.assertFalse(Files.exists(dir.resolve("image.20")));
             Assertions.assertEquals(TStatusCode.CANCELLED, controller.finishCheckpoint(result(10)).getStatusCode());
             Mockito.verify(env, Mockito.never()).loadImage(Mockito.anyString());
+            Mockito.verify(push, Mockito.times(2)).setRequestProperty(MetaHelper.IMAGE_SHA256,
+                    DigestUtils.sha256Hex(bytes));
         } finally {
             ClientPool.frontendPool = original;
         }
@@ -390,9 +483,10 @@ class CheckpointOffloadTest {
         Mockito.when(env.getFrontends(null)).thenReturn(members);
         HttpURLConnection conn = Mockito.mock(HttpURLConnection.class);
         Mockito.when(conn.getResponseCode()).thenReturn(200);
-        Mockito.when(conn.getHeaderFieldLong("X-Checkpoint-Version", -1)).thenReturn(-1L, 100L, 200L, 200L);
+        Mockito.when(conn.getInputStream()).thenReturn(installationResponse(1, 200), installationResponse(0, 100),
+                installationResponse(0, 200), installationResponse(0, 200), installationResponse(0, 200));
         Mockito.when(env.getToken()).thenReturn("test");
-        Mockito.when(conn.getHeaderFieldLong("id", -1)).thenReturn(200L, 200L, 60L, 220L);
+        Mockito.when(conn.getHeaderFieldLong("id", -1)).thenReturn(-1L, 60L, 220L);
         try (MockedStatic<Env> serving = Mockito.mockStatic(Env.class);
                 MockedStatic<HttpURLUtil> http = Mockito.mockStatic(HttpURLUtil.class)) {
             serving.when(Env::getServingEnv).thenReturn(env);
@@ -400,6 +494,8 @@ class CheckpointOffloadTest {
             CheckpointController controller = new CheckpointController();
             ReentrantReadWriteLock lock = new ReentrantReadWriteLock();
             controller.runCheckpoint(lock);
+            controller.runCheckpoint(lock);
+            Mockito.verify(conn, Mockito.never()).getHeaderFieldLong("id", -1);
             controller.runCheckpoint(lock);
             Mockito.verify(env, Mockito.never()).cleanCheckpointJournals(Mockito.anyList(),
                     Mockito.anyLong(), Mockito.anyLong());
@@ -544,7 +640,7 @@ class CheckpointOffloadTest {
             Assertions.assertTrue(Files.exists(dir.resolve("image.10")));
             Mockito.verify(copy).replayJournal(Mockito.eq(10L), Mockito.any());
             Mockito.verify(checkpointer).finishCheckpoint(Mockito.argThat(r -> r.taskId == 1
-                    && r.status.getStatusCode() == TStatusCode.OK && r.imageVersion == 10));
+                    && r.status.getStatusCode() == TStatusCode.OK && r.imageVersion == 10 && !r.isSetSha256()));
             Assertions.assertEquals(TStatusCode.CANCELLED, worker.setNextCheckpoint(task).getStatusCode());
 
             task.setTaskId(2);

@@ -347,6 +347,18 @@ public class Storage {
         }
         guard.beforePublish();
         Files.move(file, storage.getImageFile(version).toPath(), StandardCopyOption.ATOMIC_MOVE);
+        syncImageDirectory(dir);
+    }
+
+    // A previous rename may have succeeded even though syncing its directory failed.
+    public long getDurableImageSeq() throws IOException {
+        if (latestImageSeq > 0) {
+            syncImageDirectory(new File(metaDir).toPath());
+        }
+        return latestImageSeq;
+    }
+
+    private static void syncImageDirectory(Path dir) throws IOException {
         try (FileChannel channel = FileChannel.open(dir, StandardOpenOption.READ)) {
             channel.force(true);
         }

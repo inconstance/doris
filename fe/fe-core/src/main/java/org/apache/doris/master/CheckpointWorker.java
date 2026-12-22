@@ -123,7 +123,7 @@ public final class CheckpointWorker extends MasterDaemon {
         if (storage.getClusterID() != task.clusterId) {
             throw new IOException("Checkpoint storage belongs to another cluster");
         }
-        long local = storage.getLatestImageSeq();
+        long local = storage.getDurableImageSeq();
         long version;
         if (local == task.target) {
             verifyImage(env, dir, local);
@@ -138,7 +138,9 @@ public final class CheckpointWorker extends MasterDaemon {
         TFinishCheckpointRequest result = new TFinishCheckpointRequest(task.epoch, task.taskId, task.worker,
                 new TStatus(TStatusCode.OK), env.getToken());
         result.setImageVersion(version);
-        result.setSha256(MetaHelper.imageDigest(dir.resolve("image." + version)));
+        if (!task.worker.equals(task.leader)) {
+            result.setSha256(MetaHelper.imageDigest(dir.resolve("image." + version)));
+        }
         return result;
     }
 
