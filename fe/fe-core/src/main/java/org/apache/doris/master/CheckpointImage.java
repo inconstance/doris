@@ -118,7 +118,7 @@ public final class CheckpointImage {
             validate.check();
             return;
         }
-        Path temp = Files.createTempDirectory(Paths.get(env.getImageDir()), "download-");
+        Path temp = Files.createTempDirectory(Paths.get(env.getImageDir()).toRealPath(), "download-");
         Path file = temp.resolve("image." + version);
         try {
             MetaHelper.getRemoteFile(endpoint(source) + "/image?version=" + version,
