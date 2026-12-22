@@ -8,8 +8,11 @@ FE network. The existing FE RPC and HTTP transports do not add encryption here.
 ## Follow one round
 
 1. The leader's existing Checkpoint daemon runs CheckpointController. It snapshots the
-   finalized journal position and ranks live replicas by heap use reported by ping.
-   Follower and observer have equal priority. The leader's own worker is last.
+   finalized journal position. Candidates with no failures go first, followed by
+   older failures before newer ones. Ties use ascending heap usage from ping.
+   Follower and observer have equal priority. The leader ranks last within a tie.
+   Rejection allows another candidate. Once accepted, an attempt that fails is
+   retried next round. Success clears the failure history.
 2. startCheckpoint admits a single attempt and returns immediately. The same worker
    thread owns the checkpoint Env across role changes. It checks the JE epoch and master,
    replays one cursor, saves to a private directory and reloads in a fresh Env.
@@ -20,6 +23,8 @@ FE network. The existing FE RPC and HTTP transports do not add encryption here.
    header and footer structure, force the file, recheck authority and base, rename
    atomically and force the directory. Only the generating worker deserializes the image.
    A node already at that version need not reproduce identical bytes.
+   Offload transfers verify SHA-256 while writing, with a 30 MiB/s read limit.
+   The signed /put request binds the leader, recipient, epoch, version and digest.
 5. Every round, including idle rounds, /journal_id reports current replay progress
    and installed version. Lagging peers pull through /put. An unavailable, busy or
    incompatible member defers journal deletion. Under the backup and membership
