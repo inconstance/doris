@@ -115,7 +115,7 @@ public class Checkpoint extends MasterDaemon {
         }
         if (Env.getServingEnv().getCheckpointWorker() != null) {
             try {
-                controller.run(lock);
+                controller.runCheckpoint(lock);
             } catch (Exception e) {
                 throw new CheckpointException("Checkpoint offload failed", e);
             }

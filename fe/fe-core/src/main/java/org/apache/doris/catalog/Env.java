@@ -339,6 +339,7 @@ import java.util.concurrent.ConcurrentLinkedQueue;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicLong;
+import java.util.function.BooleanSupplier;
 import java.util.function.Supplier;
 import java.util.stream.Collectors;
 
@@ -445,55 +446,6 @@ public class Env {
     private static volatile long checkpointThreadId = -1;
     private volatile Checkpoint checkpointer;
     private volatile CheckpointWorker checkpointWorker;
-
-    // Serialize the final membership check with add/drop/modify frontend. No network calls under this lock.
-    public void cleanCheckpointJournals(List<Frontend> members, long term, long watermark) throws IOException {
-        if (!tryLock(false)) {
-            throw new IOException("Cannot lock frontend membership");
-        }
-        try {
-            if (!checkpointWorker.isIdle() || !isMaster() || term != epoch
-                    || !((BDBHA) haProtocol).matchesCheckpointTerm(term, nodeName)
-                    || members.size() != frontends.size()
-                    || members.stream().anyMatch(fe -> frontends.get(fe.getNodeName()) != fe)) {
-                throw new IOException("Checkpoint membership or term changed");
-            }
-            if (watermark > 0) {
-                editLog.deleteJournals(watermark + 1);
-            }
-        } finally {
-            unlock();
-        }
-    }
-
-    public CheckpointWorker getCheckpointWorker() {
-        return checkpointWorker;
-    }
-
-    private synchronized void startCheckpointWorker() {
-        if (checkpointWorker == null && Config.enable_checkpoint_offload && Config.isNotCloudMode()) {
-            CheckpointWorker worker = new CheckpointWorker();
-            checkpointThreadId = worker.getId();
-            worker.start();
-            checkpointWorker = worker;
-            LOG.info("Started checkpoint worker {}", checkpointThreadId);
-        }
-    }
-
-    public static boolean isCheckpointOperation() {
-        return isCheckpointThread() || Thread.currentThread() == getServingEnv().checkpointer;
-    }
-
-    public static boolean isOffloadReplay() {
-        return isCheckpointThread() && getServingEnv().checkpointWorker != null;
-    }
-
-    public static void exitOnReplayFailure(String reason) {
-        if (isCheckpointOperation() && getServingEnv().checkpointWorker != null) {
-            throw new IllegalStateException(reason);
-        }
-        System.exit(-1);
-    }
 
     protected List<HostInfo> helperNodes = Lists.newArrayList();
     protected HostInfo selfNode = null;
@@ -1116,6 +1068,55 @@ public class Env {
 
     public static AuditEventProcessor getCurrentAuditEventProcessor() {
         return getCurrentEnv().getAuditEventProcessor();
+    }
+
+    // Serialize the final membership check with add/drop/modify frontend. No network calls under this lock.
+    public void cleanCheckpointJournals(List<Frontend> members, long term, long watermark) throws IOException {
+        if (!tryLock(false)) {
+            throw new IOException("Cannot lock frontend membership");
+        }
+        try {
+            if (!checkpointWorker.isIdle() || !isMaster() || term != epoch
+                    || !((BDBHA) haProtocol).matchesCheckpointTerm(term, nodeName)
+                    || members.size() != frontends.size()
+                    || members.stream().anyMatch(fe -> frontends.get(fe.getNodeName()) != fe)) {
+                throw new IOException("Checkpoint membership or term changed");
+            }
+            if (watermark > 0) {
+                editLog.deleteJournals(watermark + 1);
+            }
+        } finally {
+            unlock();
+        }
+    }
+
+    public CheckpointWorker getCheckpointWorker() {
+        return checkpointWorker;
+    }
+
+    private synchronized void startCheckpointWorker() {
+        if (checkpointWorker == null && Config.enable_checkpoint_offload && Config.isNotCloudMode()) {
+            CheckpointWorker worker = new CheckpointWorker();
+            checkpointThreadId = worker.getId();
+            worker.start();
+            checkpointWorker = worker;
+            LOG.info("Started checkpoint worker {}", checkpointThreadId);
+        }
+    }
+
+    public static boolean isCheckpointOperation() {
+        return isCheckpointThread() || Thread.currentThread() == getServingEnv().checkpointer;
+    }
+
+    public static boolean isOffloadReplay() {
+        return isCheckpointThread() && getServingEnv().checkpointWorker != null;
+    }
+
+    public static void exitOnReplayFailure(String reason) {
+        if (isCheckpointOperation() && getServingEnv().checkpointWorker != null) {
+            throw new IllegalStateException(reason);
+        }
+        System.exit(-1);
     }
 
     public Checkpoint getCheckpointer() {
@@ -2368,6 +2369,9 @@ public class Env {
         MetaContext.get().setMetaVersion(journalVersion);
 
         long replayedJournalId = dis.readLong();
+        if (isOffloadReplay() && replayedJournalId != this.replayedJournalId.get()) {
+            throw new IOException("Image file name and journal position disagree");
+        }
         newChecksum ^= replayedJournalId;
 
         long catalogId = dis.readLong();
@@ -3236,7 +3240,7 @@ public class Env {
         return replayJournal(toJournalId, null);
     }
 
-    public synchronized boolean replayJournal(long toJournalId, java.util.function.BooleanSupplier stopAfterBatch) {
+    public synchronized boolean replayJournal(long toJournalId, BooleanSupplier stopAfterBatch) {
         long newToJournalId = toJournalId;
         if (newToJournalId == -1) {
             newToJournalId = getMaxJournalId();
@@ -3255,6 +3259,16 @@ public class Env {
             return false;
         }
 
+        try {
+            return replayJournalEntries(cursor, newToJournalId, stopAfterBatch);
+        } finally {
+            if (stopAfterBatch != null) {
+                cursor.close();
+            }
+        }
+    }
+
+    private boolean replayJournalEntries(JournalCursor cursor, long target, BooleanSupplier stopAfterBatch) {
         long startTime = System.currentTimeMillis();
         boolean hasLog = false;
         int batchSize = 0;
@@ -3262,7 +3276,7 @@ public class Env {
             long entityStartTime = System.currentTimeMillis();
             Pair<Long, JournalEntity> kv = cursor.next();
             if (kv == null) {
-                if (stopAfterBatch != null && replayedJournalId.get() != newToJournalId) {
+                if (stopAfterBatch != null && replayedJournalId.get() != target) {
                     throw new IllegalStateException("Checkpoint journal ended at " + replayedJournalId.get());
                 }
                 break;

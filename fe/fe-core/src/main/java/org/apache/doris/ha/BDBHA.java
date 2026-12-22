@@ -36,6 +36,7 @@ import com.sleepycat.je.rep.util.ReplicationGroupAdmin;
 import org.apache.logging.log4j.LogManager;
 import org.apache.logging.log4j.Logger;
 
+import java.io.IOException;
 import java.net.InetSocketAddress;
 import java.util.ArrayList;
 import java.util.HashSet;
@@ -66,6 +67,15 @@ public class BDBHA implements HAProtocol {
     public BDBHA(BDBEnvironment env, String nodeName) {
         this.environment = env;
         this.nodeName = nodeName;
+    }
+
+    public static void checkCheckpointEpoch(Env env, long epoch, String leader) throws IOException {
+        if (!env.isReady() || env.isMaster() != leader.equals(env.getNodeName())
+                || (env.isMaster() && env.getEpoch() != epoch)
+                || !(env.getHaProtocol() instanceof BDBHA)
+                || !((BDBHA) env.getHaProtocol()).matchesCheckpointTerm(epoch, leader)) {
+            throw new IOException("Stale checkpoint term " + epoch);
+        }
     }
 
     // Followers do not set Env.epoch. Read the same replicated record count used by fencing().

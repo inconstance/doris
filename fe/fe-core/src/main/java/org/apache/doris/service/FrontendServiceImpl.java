@@ -2364,7 +2364,7 @@ public class FrontendServiceImpl implements FrontendService.Iface {
         if (!acceptCheckpointRpc(env, request.getToken()) || env.isMaster()) {
             return new TStatus(TStatusCode.CANCELLED);
         }
-        return env.getCheckpointWorker().submit(request);
+        return env.getCheckpointWorker().setNextCheckpoint(request);
     }
 
     @Override

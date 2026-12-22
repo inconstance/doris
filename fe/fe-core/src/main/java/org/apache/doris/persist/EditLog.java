@@ -1190,6 +1190,9 @@ public class EditLog {
                     try {
                         log.getTableIf().replayAddConstraint(log.getConstraint());
                     } catch (Exception e) {
+                        if (Env.isOffloadReplay()) {
+                            throw e;
+                        }
                         LOG.error("Failed to replay add constraint", e);
                     }
                     break;
@@ -1199,6 +1202,9 @@ public class EditLog {
                     try {
                         log.getTableIf().replayDropConstraint(log.getConstraint().getName());
                     } catch (Exception e) {
+                        if (Env.isOffloadReplay()) {
+                            throw e;
+                        }
                         LOG.error("Failed to replay drop constraint", e);
                     }
                     break;
@@ -1459,6 +1465,9 @@ public class EditLog {
                 }
             }
         } catch (MetaNotFoundException e) {
+            if (Env.isOffloadReplay()) {
+                throw new IllegalStateException("Missing metadata during checkpoint replay at " + logId, e);
+            }
             /*
              * In the following cases, doris may record metadata modification information
              * for a table that no longer exists.

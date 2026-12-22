@@ -21,6 +21,7 @@ import org.apache.doris.catalog.Env;
 import org.apache.doris.common.ClientPool;
 import org.apache.doris.common.Config;
 import org.apache.doris.common.FeConstants;
+import org.apache.doris.ha.BDBHA;
 import org.apache.doris.persist.MetaCleaner;
 import org.apache.doris.persist.Storage;
 import org.apache.doris.system.Frontend;
@@ -47,86 +48,180 @@ import java.util.concurrent.locks.ReentrantReadWriteLock;
 
 final class CheckpointController {
     private static final Logger LOG = LogManager.getLogger(CheckpointController.class);
-    private long sequence;
+    private final Map<String, Long> lastFailedTime = new HashMap<>();
+    private long nextTaskId;
     private volatile Attempt pending;
 
-    void run(ReentrantReadWriteLock lock) throws Exception {
+    void runCheckpoint(ReentrantReadWriteLock backupLock) throws Exception {
         Env env = Env.getServingEnv();
         long epoch = env.getEpoch();
-        CheckpointImage.validateTerm(env, epoch, env.getNodeName());
-        Storage storage = new Storage(env.getImageDir());
-        long base = storage.getLatestImageSeq();
-        long target = target(base, env.getEditLog().getFinalizedJournalId(), Config.checkpoint_offload_max_entries);
-        if (target > base) {
-            generate(env, epoch, base, target);
+        BDBHA.checkCheckpointEpoch(env, epoch, env.getNodeName());
+        long base = new Storage(env.getImageDir()).getLatestImageSeq();
+        long finalized = env.getEditLog().getFinalizedJournalId();
+        TFinishCheckpointRequest created = null;
+        if (finalized > base) {
+            long target = checkpointTarget(base, finalized, Config.checkpoint_offload_max_entries);
+            created = createImage(env, epoch, base, target);
         }
-        // Retry distribution and reclamation even if this round produced no new image.
-        CheckpointImage.validateTerm(env, epoch, env.getNodeName());
+
+        // A failed attempt may still have installed an image before losing the callback.
+        BDBHA.checkCheckpointEpoch(env, epoch, env.getNodeName());
+        Storage storage = new Storage(env.getImageDir());
+        long version = storage.getLatestImageSeq();
+        if (version == 0) {
+            return;
+        }
+        List<Frontend> members = env.getFrontends(null);
+        String digest = created != null && created.imageVersion == version ? created.sha256 : null;
+        long minReplayed = pushImage(env, epoch, storage, members, digest);
+        long deleteVersion = Math.min(version, Math.min(storage.getLatestValidatedImageSeq(), minReplayed));
+
+        // A backup reads both the image and the journals. Network I/O must finish before taking this lock.
+        backupLock.writeLock().lock();
         try {
-            distributeAndClean(env, epoch, lock);
-        } finally {
+            BDBHA.checkCheckpointEpoch(env, epoch, env.getNodeName());
+            if (deleteVersion > 0) {
+                deleteOldJournals(env, epoch, members, deleteVersion);
+            }
             new MetaCleaner(env.getImageDir()).clean();
+        } finally {
+            backupLock.writeLock().unlock();
         }
     }
 
-    static long target(long base, long finalized, long limit) {
+    static long checkpointTarget(long base, long finalized, long limit) {
         return limit > 0 && finalized - base > limit ? base + limit : finalized;
     }
 
-    static void orderWorkers(List<Frontend> candidates, String leader) {
-        Map<Frontend, Double> heap = new HashMap<>();
-        candidates.removeIf(fe -> !fe.isAlive() && !leader.equals(fe.getNodeName()));
-        for (Frontend fe : candidates) {
-            heap.put(fe, leader.equals(fe.getNodeName()) ? Double.POSITIVE_INFINITY : fe.getHeapUsedPercent());
+    private TFinishCheckpointRequest createImage(Env env, long epoch, long base, long target)
+            throws IOException, InterruptedException {
+        Attempt attempt = selectWorker(env, epoch, base, target);
+        if (attempt == null) {
+            LOG.warn("No worker accepted checkpoint {}", target);
+            return null;
         }
-        candidates.sort(Comparator.comparingDouble(heap::get));
+        TStartCheckpointRequest task = attempt.task;
+        try {
+            TFinishCheckpointRequest result = attempt.waitForCheckpoint(env);
+            if (!task.worker.equals(task.leader)) {
+                downloadImage(env, attempt, result);
+            }
+            lastFailedTime.clear();
+            LOG.info("Checkpoint {} on {} advanced {} to {} (target {})",
+                    task.taskId, task.worker, base, result.imageVersion, target);
+            return result;
+        } catch (InterruptedException e) {
+            Thread.currentThread().interrupt();
+            throw e;
+        } catch (Exception e) {
+            lastFailedTime.put(task.worker, System.currentTimeMillis());
+            LOG.warn("Checkpoint {} on {} failed", task.taskId, task.worker, e);
+            return null;
+        } finally {
+            pending = null;
+        }
     }
 
-    private void generate(Env env, long epoch, long base, long target) throws Exception {
-        List<Frontend> workers = env.getFrontends(null);
-        orderWorkers(workers, env.getNodeName());
-        for (Frontend worker : workers) {
-            CheckpointImage.validateTerm(env, epoch, env.getNodeName());
-            TStartCheckpointRequest task = new TStartCheckpointRequest(epoch, ++sequence, env.getNodeName(),
+    private Attempt selectWorker(Env env, long epoch, long base, long target) throws IOException {
+        List<Frontend> candidates = env.getFrontends(null);
+        orderWorkers(candidates, env.getNodeName());
+        for (Frontend worker : candidates) {
+            BDBHA.checkCheckpointEpoch(env, epoch, env.getNodeName());
+            TStartCheckpointRequest task = new TStartCheckpointRequest(epoch, ++nextTaskId, env.getNodeName(),
                     worker.getNodeName(), base, target,
                     System.currentTimeMillis() + Config.checkpoint_offload_timeout_seconds * 1000L,
                     env.getClusterId(), FeConstants.meta_version, env.getToken());
-            Attempt attempt = new Attempt(task);
-            pending = attempt;
+            // Completion can race the return of startCheckpoint, even for a local worker.
+            pending = new Attempt(task);
             try {
-                boolean local = task.leader.equals(task.worker);
-                TStatus status = local ? env.getCheckpointWorker().submit(task)
-                        : call(worker, client -> client.startCheckpoint(task));
-                if (status.getStatusCode() != TStatusCode.OK) {
-                    continue;
+                if (startCheckpoint(env, worker, task).getStatusCode() == TStatusCode.OK) {
+                    return pending;
                 }
-                CheckpointImage image = attempt.await(env);
-                if (!local) {
-                    image.download(env, worker, () -> attempt.checkLeader(env));
-                }
-                LOG.info("Checkpoint {} from {} advanced {} to {} (target {})",
-                        task.taskId, task.worker, base, image.version, target);
-                return;
-            } catch (InterruptedException e) {
-                Thread.currentThread().interrupt();
-                throw e;
             } catch (Exception e) {
-                LOG.warn("Checkpoint {} on {} failed", task.taskId, task.worker, e);
-                if (new Storage(env.getImageDir()).getLatestImageSeq() != base) {
-                    return;
-                }
-            } finally {
-                pending = null;
+                LOG.warn("Cannot submit checkpoint {} to {}", task.taskId, task.worker, e);
             }
+            pending = null;
         }
+        return null;
+    }
+
+    void orderWorkers(List<Frontend> candidates, String leader) {
+        candidates.removeIf(fe -> !fe.isAlive() && !leader.equals(fe.getNodeName()));
+        // Freeze heartbeat values for the duration of the sort.
+        Map<Frontend, Double> heap = new HashMap<>();
+        for (Frontend fe : candidates) {
+            heap.put(fe, leader.equals(fe.getNodeName()) ? Double.POSITIVE_INFINITY : fe.getHeapUsedPercent());
+        }
+        candidates.sort(Comparator.comparingLong((Frontend fe) -> lastFailedTime.getOrDefault(fe.getNodeName(), -1L))
+                .thenComparingDouble(heap::get));
+    }
+
+    private TStatus startCheckpoint(Env env, Frontend worker, TStartCheckpointRequest task) throws Exception {
+        if (task.worker.equals(task.leader)) {
+            return env.getCheckpointWorker().setNextCheckpoint(task);
+        }
+        return sendCheckpointRpc(worker, client -> client.startCheckpoint(task));
     }
 
     TStatus finishCheckpoint(TFinishCheckpointRequest result) {
         Attempt attempt = pending;
-        return new TStatus(attempt != null && attempt.complete(result) ? TStatusCode.OK : TStatusCode.CANCELLED);
+        if (attempt == null) {
+            return new TStatus(TStatusCode.CANCELLED);
+        }
+        try {
+            attempt.checkLeadership(Env.getServingEnv());
+            if (attempt.acceptResult(result)) {
+                return new TStatus(TStatusCode.OK);
+            }
+        } catch (IOException e) {
+            LOG.warn("Rejected checkpoint {}: {}", result.taskId, e.getMessage());
+        }
+        return new TStatus(TStatusCode.CANCELLED);
     }
 
-    // Register before sending the RPC. Even an immediate local completion belongs to exactly one attempt.
+    private void downloadImage(Env env, Attempt attempt, TFinishCheckpointRequest result) throws IOException {
+        Frontend worker = env.getFeByName(result.worker);
+        if (worker == null) {
+            throw new IOException("Worker removed before download");
+        }
+        MetaHelper.downloadImage(env, worker, result.imageVersion, result.sha256, () -> attempt.checkLeadership(env));
+    }
+
+    // A pre-install replay position is conservative: installing an image never advances serving replay.
+    private long pushImage(Env env, long epoch, Storage storage, List<Frontend> members, String digest)
+            throws IOException {
+        long version = storage.getLatestImageSeq();
+        long minReplayed = version;
+        for (Frontend peer : members) {
+            if (peer.getNodeName().equals(env.getNodeName())) {
+                continue;
+            }
+            BDBHA.checkCheckpointEpoch(env, epoch, env.getNodeName());
+            try {
+                MetaHelper.ImageProgress progress = MetaHelper.getJournalProgress(peer);
+                if (progress.installed < version) {
+                    if (digest == null) {
+                        digest = MetaHelper.imageDigest(storage.getImageFile(version).toPath());
+                    }
+                    MetaHelper.pushImage(env, peer, epoch, version, digest);
+                }
+                minReplayed = Math.min(minReplayed, progress.replayed);
+            } catch (IOException e) {
+                LOG.warn("Cannot confirm image {} on {}, retaining journals", version, peer.getNodeName(), e);
+                minReplayed = 0;
+            }
+        }
+        return minReplayed;
+    }
+
+    private void deleteOldJournals(Env env, long epoch, List<Frontend> members, long deleteVersion) {
+        try {
+            env.cleanCheckpointJournals(members, epoch, deleteVersion);
+        } catch (IOException e) {
+            LOG.warn("Deferring journal cleanup: {}", e.getMessage());
+        }
+    }
+
     static final class Attempt {
         private final TStartCheckpointRequest task;
         private final CompletableFuture<TFinishCheckpointRequest> completion = new CompletableFuture<>();
@@ -135,7 +230,7 @@ final class CheckpointController {
             this.task = task;
         }
 
-        boolean complete(TFinishCheckpointRequest result) {
+        boolean acceptResult(TFinishCheckpointRequest result) {
             if (result.epoch != task.epoch || result.taskId != task.taskId || !task.worker.equals(result.worker)
                     || System.currentTimeMillis() >= task.deadlineMs) {
                 return false;
@@ -148,73 +243,36 @@ final class CheckpointController {
             return completion.complete(result);
         }
 
-        void checkLeader(Env env) throws IOException {
-            CheckpointImage.validateTerm(env, task.epoch, task.leader);
+        void checkLeadership(Env env) throws IOException {
+            BDBHA.checkCheckpointEpoch(env, task.epoch, task.leader);
             if (System.currentTimeMillis() >= task.deadlineMs || env.getFeByName(task.worker) == null) {
                 throw new IOException("Expired checkpoint or removed worker");
             }
         }
 
-        CheckpointImage await(Env env) throws Exception {
+        TFinishCheckpointRequest waitForCheckpoint(Env env) throws Exception {
             while (true) {
-                checkLeader(env);
+                checkLeadership(env);
+                long remaining = Math.max(1, task.deadlineMs - System.currentTimeMillis());
                 try {
-                    TFinishCheckpointRequest result = completion.get(1, TimeUnit.SECONDS);
-                    checkLeader(env);
+                    TFinishCheckpointRequest result = completion.get(Math.min(1000, remaining), TimeUnit.MILLISECONDS);
+                    checkLeadership(env);
                     if (result.status.getStatusCode() != TStatusCode.OK) {
                         throw new IOException("Worker failed to create checkpoint");
                     }
-                    return new CheckpointImage(result.imageVersion, result.sha256);
+                    return result;
                 } catch (TimeoutException waiting) {
-                    // Check leadership while the worker is replaying.
+                    // Recheck leadership while the worker is replaying.
                 }
             }
         }
     }
 
-    private void distributeAndClean(Env env, long epoch, ReentrantReadWriteLock lock) throws IOException {
-        Storage storage = new Storage(env.getImageDir());
-        long version = storage.getLatestImageSeq();
-        if (version == 0) {
-            return;
-        }
-        long safe = Math.min(version, storage.getLatestValidatedImageSeq());
-        List<Frontend> members = env.getFrontends(null);
-        CheckpointImage image = null;
-        for (Frontend peer : members) {
-            if (peer.getNodeName().equals(env.getNodeName())) {
-                continue;
-            }
-            try {
-                CheckpointImage.Progress progress = CheckpointImage.readProgress(peer);
-                if (progress.installed < version) {
-                    if (image == null) {
-                        String digest = CheckpointImage.digest(storage.getImageFile(version).toPath());
-                        image = new CheckpointImage(version, digest);
-                    }
-                    image.push(env, peer, epoch);
-                }
-                safe = Math.min(safe, progress.replayed);
-            } catch (Exception e) {
-                LOG.warn("Deferring journal cleanup, cannot confirm {}", peer.getNodeName(), e);
-                safe = 0;
-            }
-        }
-        if (safe > 0) {
-            lock.writeLock().lock();
-            try {
-                env.cleanCheckpointJournals(members, epoch, safe);
-            } finally {
-                lock.writeLock().unlock();
-            }
-        }
-    }
-
-    interface Rpc {
+    interface CheckpointRpc {
         TStatus invoke(FrontendService.Client client) throws TException;
     }
 
-    static TStatus call(Frontend fe, Rpc rpc) throws Exception {
+    static TStatus sendCheckpointRpc(Frontend fe, CheckpointRpc rpc) throws Exception {
         TNetworkAddress address = new TNetworkAddress(fe.getHost(),
                 fe.getRpcPort() > 0 ? fe.getRpcPort() : Config.rpc_port);
         FrontendService.Client client = ClientPool.frontendPool.borrowObject(address);

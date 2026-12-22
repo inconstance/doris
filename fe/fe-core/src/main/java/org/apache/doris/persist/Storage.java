@@ -17,19 +17,29 @@
 
 package org.apache.doris.persist;
 
+import org.apache.doris.common.FeConstants;
 import org.apache.doris.ha.FrontendNodeType;
+import org.apache.doris.persist.meta.MetaFooter;
+import org.apache.doris.persist.meta.MetaHeader;
 
 import com.google.common.base.Preconditions;
 import com.google.common.base.Strings;
 import com.google.common.collect.Lists;
+import org.apache.commons.io.IOUtils;
 import org.apache.logging.log4j.LogManager;
 import org.apache.logging.log4j.Logger;
 
+import java.io.DataInputStream;
 import java.io.File;
 import java.io.FileInputStream;
 import java.io.FileOutputStream;
 import java.io.IOException;
 import java.io.RandomAccessFile;
+import java.nio.channels.FileChannel;
+import java.nio.file.Files;
+import java.nio.file.Path;
+import java.nio.file.StandardCopyOption;
+import java.nio.file.StandardOpenOption;
 import java.security.SecureRandom;
 import java.util.ArrayList;
 import java.util.Collections;
@@ -310,6 +320,35 @@ public class Storage {
         if (!from.renameTo(to)) {
             throw new IOException("Failed to rename  " + from.getCanonicalPath()
                     + " to " + to.getCanonicalPath());
+        }
+    }
+
+    public interface PublicationGuard {
+        void beforePublish() throws IOException;
+    }
+
+    // All paths publish from a private file on the same filesystem. Never overwrite a newer image.
+    public static synchronized void publishImage(Path file, long version, long expectedBase,
+            PublicationGuard guard) throws IOException {
+        try (DataInputStream in = new DataInputStream(Files.newInputStream(file))) {
+            IOUtils.skipFully(in, MetaHeader.read(file.toFile()).getEnd());
+            if (in.readInt() != FeConstants.meta_version || in.readLong() != version) {
+                throw new IOException("Unexpected checkpoint header for " + version);
+            }
+        }
+        MetaFooter.read(file.toFile());
+        try (FileChannel channel = FileChannel.open(file, StandardOpenOption.WRITE)) {
+            channel.force(true);
+        }
+        Path dir = file.getParent().getParent();
+        Storage storage = new Storage(dir.toString());
+        if (storage.getLatestImageSeq() != expectedBase || version <= expectedBase) {
+            throw new IOException("Checkpoint base changed before publish");
+        }
+        guard.beforePublish();
+        Files.move(file, storage.getImageFile(version).toPath(), StandardCopyOption.ATOMIC_MOVE);
+        try (FileChannel channel = FileChannel.open(dir, StandardOpenOption.READ)) {
+            channel.force(true);
         }
     }
 

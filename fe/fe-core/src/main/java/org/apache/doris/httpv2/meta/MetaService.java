@@ -21,10 +21,10 @@ import org.apache.doris.catalog.Env;
 import org.apache.doris.common.Config;
 import org.apache.doris.common.DdlException;
 import org.apache.doris.common.util.NetUtils;
+import org.apache.doris.ha.BDBHA;
 import org.apache.doris.ha.FrontendNodeType;
 import org.apache.doris.httpv2.entity.ResponseEntityBuilder;
 import org.apache.doris.httpv2.rest.RestBaseController;
-import org.apache.doris.master.CheckpointImage;
 import org.apache.doris.master.MetaHelper;
 import org.apache.doris.persist.MetaCleaner;
 import org.apache.doris.persist.Storage;
@@ -44,6 +44,8 @@ import org.springframework.web.bind.annotation.RestController;
 import java.io.File;
 import java.io.FileNotFoundException;
 import java.io.IOException;
+import java.nio.charset.StandardCharsets;
+import java.security.MessageDigest;
 import java.util.Map;
 
 @RestController
@@ -104,7 +106,13 @@ public class MetaService extends RestBaseController {
         }
 
         try {
-            writeFileResponse(request, response, imageFile);
+            // The offload caller already has the expected SHA-256 from the control plane.
+            if ("sha256".equals(request.getParameter("checksum"))) {
+                response.setHeader(MetaHelper.X_IMAGE_SIZE, Long.toString(imageFile.length()));
+                getFile(request, response, imageFile, imageFile.getName());
+            } else {
+                writeFileResponse(request, response, imageFile);
+            }
             return null;
         } catch (IOException e) {
             return ResponseEntityBuilder.internalError(e.getMessage());
@@ -161,7 +169,7 @@ public class MetaService extends RestBaseController {
         if (env.getCheckpointWorker() != null) {
             try {
                 Frontend leader = env.checkFeExist(clientHost, Integer.parseInt(clientPort));
-                CheckpointImage.receive(env, leader, version, request, response);
+                installCheckpointImage(env, leader, version, request, response);
                 new MetaCleaner(env.getImageDir()).clean();
                 return ResponseEntityBuilder.ok();
             } catch (Exception e) {
@@ -199,6 +207,28 @@ public class MetaService extends RestBaseController {
             LOG.error("Follower/Observer delete old image file fail.", e);
         }
         return ResponseEntityBuilder.ok();
+    }
+
+    private void installCheckpointImage(Env env, Frontend leader, long version,
+            HttpServletRequest request, HttpServletResponse response) throws IOException {
+        long epoch = Long.parseLong(request.getHeader(MetaHelper.CHECKPOINT_EPOCH));
+        String digest = request.getHeader(MetaHelper.IMAGE_SHA256);
+        String signature = request.getHeader(MetaHelper.PUT_SIGNATURE);
+        String name = leader.getNodeName();
+        BDBHA.checkCheckpointEpoch(env, epoch, name);
+        if (env.isMaster() || signature == null || digest == null || Strings.isNullOrEmpty(env.getToken())) {
+            throw new IOException("Missing checkpoint installation authority");
+        }
+        String expected = MetaHelper.signImagePush(env, name, env.getNodeName(), epoch, version, digest);
+        if (!MessageDigest.isEqual(signature.getBytes(StandardCharsets.US_ASCII),
+                expected.getBytes(StandardCharsets.US_ASCII))) {
+            throw new IOException("Invalid checkpoint installation signature");
+        }
+        if (version <= 0 || version > env.getMaxJournalId() || !env.getCheckpointWorker().isIdle()) {
+            throw new IOException("Peer not ready to install checkpoint " + version);
+        }
+        MetaHelper.downloadImage(env, leader, version, digest, () -> BDBHA.checkCheckpointEpoch(env, epoch, name));
+        response.setHeader(MetaHelper.INSTALLED_IMAGE, Long.toString(version));
     }
 
     @RequestMapping(path = "/journal_id", method = RequestMethod.GET)

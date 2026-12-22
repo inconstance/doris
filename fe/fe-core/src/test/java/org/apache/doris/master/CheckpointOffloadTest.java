@@ -24,6 +24,7 @@ import org.apache.doris.common.FeConstants;
 import org.apache.doris.common.GenericPool;
 import org.apache.doris.common.Pair;
 import org.apache.doris.common.jmockit.Deencapsulation;
+import org.apache.doris.common.lock.MonitoredReentrantLock;
 import org.apache.doris.common.util.HttpURLUtil;
 import org.apache.doris.ha.BDBHA;
 import org.apache.doris.ha.FrontendNodeType;
@@ -31,10 +32,14 @@ import org.apache.doris.journal.JournalCursor;
 import org.apache.doris.journal.JournalEntity;
 import org.apache.doris.journal.bdbje.BDBEnvironment;
 import org.apache.doris.journal.bdbje.BDBJournalCursor;
+import org.apache.doris.meta.MetaContext;
 import org.apache.doris.persist.EditLog;
 import org.apache.doris.persist.OperationType;
+import org.apache.doris.persist.Storage;
 import org.apache.doris.persist.meta.MetaFooter;
 import org.apache.doris.persist.meta.MetaHeader;
+import org.apache.doris.qe.VariableMgr;
+import org.apache.doris.service.FrontendServiceImpl;
 import org.apache.doris.system.Frontend;
 import org.apache.doris.system.FrontendHbResponse;
 import org.apache.doris.thrift.FrontendService;
@@ -57,12 +62,15 @@ import org.apache.thrift.TSerializer;
 import org.junit.jupiter.api.Assertions;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.io.TempDir;
+import org.mockito.MockedConstruction;
 import org.mockito.MockedStatic;
 import org.mockito.Mockito;
 
 import java.io.ByteArrayInputStream;
 import java.io.DataOutputStream;
+import java.io.File;
 import java.io.IOException;
+import java.lang.reflect.Field;
 import java.net.HttpURLConnection;
 import java.nio.file.Files;
 import java.nio.file.Path;
@@ -71,6 +79,7 @@ import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.Collections;
 import java.util.List;
+import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.atomic.AtomicLong;
 import java.util.concurrent.locks.ReentrantReadWriteLock;
 
@@ -94,19 +103,19 @@ class CheckpointOffloadTest {
         CheckpointController.Attempt attempt = new CheckpointController.Attempt(task);
         TFinishCheckpointRequest result = result(200);
         result.epoch--;
-        Assertions.assertFalse(attempt.complete(result));
+        Assertions.assertFalse(attempt.acceptResult(result));
         result.epoch++;
         result.taskId++;
-        Assertions.assertFalse(attempt.complete(result));
+        Assertions.assertFalse(attempt.acceptResult(result));
         result.taskId--;
         result.worker = "other";
-        Assertions.assertFalse(attempt.complete(result));
-        Assertions.assertFalse(attempt.complete(result(100)));
-        Assertions.assertFalse(attempt.complete(result(301)));
-        Assertions.assertTrue(attempt.complete(result(200)));
-        Assertions.assertFalse(attempt.complete(result(200)));
+        Assertions.assertFalse(attempt.acceptResult(result));
+        Assertions.assertFalse(attempt.acceptResult(result(100)));
+        Assertions.assertFalse(attempt.acceptResult(result(301)));
+        Assertions.assertTrue(attempt.acceptResult(result(200)));
+        Assertions.assertFalse(attempt.acceptResult(result(200)));
         task.deadlineMs = 1;
-        Assertions.assertFalse(new CheckpointController.Attempt(task).complete(result(200)));
+        Assertions.assertFalse(new CheckpointController.Attempt(task).acceptResult(result(200)));
     }
 
     @Test
@@ -124,9 +133,9 @@ class CheckpointOffloadTest {
 
     @Test
     void progressiveTargetAndHeapLimits() throws Exception {
-        Assertions.assertEquals(300, CheckpointController.target(100, 300, 0));
-        Assertions.assertEquals(110, CheckpointController.target(100, 300, 10));
-        Assertions.assertEquals(300, CheckpointController.target(100, 300, Long.MAX_VALUE));
+        Assertions.assertEquals(300, CheckpointController.checkpointTarget(100, 300, 0));
+        Assertions.assertEquals(110, CheckpointController.checkpointTarget(100, 300, 10));
+        Assertions.assertEquals(300, CheckpointController.checkpointTarget(100, 300, Long.MAX_VALUE));
         int soft = Config.checkpoint_offload_stop_heap_percent;
         Assertions.assertFalse(CheckpointWorker.shouldStop(soft - 1));
         Assertions.assertTrue(CheckpointWorker.shouldStop(soft));
@@ -135,11 +144,13 @@ class CheckpointOffloadTest {
     }
 
     @Test
-    void rejectsOldLeaderAndPromotedWorker() throws Exception {
+    void rejectsOldLeaderAndPromotedWorker(@TempDir Path dir) throws Exception {
         Env serving = Mockito.mock(Env.class);
         BDBHA ha = Mockito.mock(BDBHA.class);
         Frontend peer = Mockito.mock(Frontend.class);
         Frontend leader = Mockito.mock(Frontend.class);
+        Mockito.when(serving.getMaxJournalId()).thenReturn(300L);
+        Mockito.when(serving.getImageDir()).thenReturn(dir.toString());
         Mockito.when(serving.isReady()).thenReturn(true);
         Mockito.when(serving.getClusterId()).thenReturn(1);
         Mockito.when(serving.getNodeName()).thenReturn("peer");
@@ -149,13 +160,13 @@ class CheckpointOffloadTest {
         Mockito.when(ha.matchesCheckpointTerm(5, "leader")).thenReturn(true);
         try (MockedStatic<Env> statics = Mockito.mockStatic(Env.class)) {
             statics.when(Env::getServingEnv).thenReturn(serving);
-            CheckpointImage.validateTerm(serving, 5, "leader");
-            Assertions.assertThrows(IOException.class, () -> CheckpointImage.validateTerm(serving, 4, "leader"));
+            BDBHA.checkCheckpointEpoch(serving, 5, "leader");
+            Assertions.assertThrows(IOException.class, () -> BDBHA.checkCheckpointEpoch(serving, 4, "leader"));
             CheckpointWorker worker = new CheckpointWorker();
-            Assertions.assertEquals(TStatusCode.OK, worker.submit(task()).getStatusCode());
-            Assertions.assertEquals(TStatusCode.CANCELLED, worker.submit(task()).getStatusCode());
+            Assertions.assertEquals(TStatusCode.OK, worker.setNextCheckpoint(task()).getStatusCode());
+            Assertions.assertEquals(TStatusCode.CANCELLED, worker.setNextCheckpoint(task()).getStatusCode());
             Mockito.when(serving.isMaster()).thenReturn(true);
-            Assertions.assertThrows(IOException.class, () -> CheckpointImage.validateTerm(serving, 5, "leader"));
+            Assertions.assertThrows(IOException.class, () -> BDBHA.checkCheckpointEpoch(serving, 5, "leader"));
         }
     }
 
@@ -169,15 +180,15 @@ class CheckpointOffloadTest {
         List<Frontend> candidates = new ArrayList<>(Arrays.asList(leader, observer, follower));
         observer.handleHbResponse(heartbeat("o", 65), false);
         follower.handleHbResponse(heartbeat("f", 25), false);
-        CheckpointController.orderWorkers(candidates, "l");
+        new CheckpointController().orderWorkers(candidates, "l");
         Assertions.assertEquals(Arrays.asList(follower, observer, leader), candidates);
 
         observer.handleHbResponse(heartbeat("o", 10), false);
-        CheckpointController.orderWorkers(candidates, "l");
+        new CheckpointController().orderWorkers(candidates, "l");
         Assertions.assertEquals(Arrays.asList(observer, follower, leader), candidates);
 
         observer.setIsAlive(false);
-        CheckpointController.orderWorkers(candidates, "l");
+        new CheckpointController().orderWorkers(candidates, "l");
         Assertions.assertEquals(Arrays.asList(follower, leader), candidates);
     }
 
@@ -226,13 +237,13 @@ class CheckpointOffloadTest {
     void publicationChecksVersionBaseAndTermBeforeRename(@TempDir Path dir) throws Exception {
         Path file = Files.createTempDirectory(dir, "stage").resolve("image.10");
         writeImage(file);
-        Assertions.assertThrows(IOException.class, () -> CheckpointImage.publish(file, 11, 0, () -> { }));
-        Assertions.assertThrows(IOException.class, () -> CheckpointImage.publish(file, 10, 1, () -> { }));
-        Assertions.assertThrows(IOException.class, () -> CheckpointImage.publish(file, 10, 0, () -> {
+        Assertions.assertThrows(IOException.class, () -> Storage.publishImage(file, 11, 0, () -> { }));
+        Assertions.assertThrows(IOException.class, () -> Storage.publishImage(file, 10, 1, () -> { }));
+        Assertions.assertThrows(IOException.class, () -> Storage.publishImage(file, 10, 0, () -> {
             throw new IOException("lost leadership");
         }));
         Assertions.assertFalse(Files.exists(dir.resolve("image.10")));
-        CheckpointImage.publish(file, 10, 0, () -> { });
+        Storage.publishImage(file, 10, 0, () -> { });
         Assertions.assertTrue(Files.exists(dir.resolve("image.10")));
     }
 
@@ -267,13 +278,27 @@ class CheckpointOffloadTest {
         Mockito.when(env.getEditLog()).thenReturn(log);
         Mockito.when(log.getFinalizedJournalId()).thenReturn(20L);
         Mockito.when(env.getFeByName("peer")).thenReturn(peer);
-        Mockito.when(env.getFrontends(null)).thenAnswer(call -> new ArrayList<>(Collections.singletonList(peer)));
+        Frontend backup = new Frontend(FrontendNodeType.OBSERVER, "backup", "localhost", 11);
+        backup.setIsAlive(true);
+        backup.handleHbResponse(heartbeat("backup", 50), false);
+        Mockito.when(env.getFeByName("backup")).thenReturn(backup);
+        Mockito.when(env.getFrontends(null)).thenAnswer(call -> new ArrayList<>(Arrays.asList(peer, backup)));
+        List<String> attempts = new ArrayList<>();
         CheckpointController controller = new CheckpointController();
         FrontendService.Client client = Mockito.mock(FrontendService.Client.class);
         Mockito.when(client.startCheckpoint(Mockito.any())).thenAnswer(call -> {
             TStartCheckpointRequest task = call.getArgument(0);
             Assertions.assertEquals(20, task.target);
             TFinishCheckpointRequest finish = result(10);
+            attempts.add(task.worker);
+            Assertions.assertEquals(attempts.size(), task.taskId);
+            if (task.worker.equals("backup")) {
+                return new TStatus(TStatusCode.CANCELLED);
+            }
+            finish.setTaskId(task.taskId);
+            if (task.taskId == 1) {
+                finish.setStatus(new TStatus(TStatusCode.INTERNAL_ERROR));
+            }
             finish.setSha256(DigestUtils.sha256Hex(bytes));
             Assertions.assertEquals(TStatusCode.OK, controller.finishCheckpoint(finish).getStatusCode());
             return new TStatus(TStatusCode.OK);
@@ -291,7 +316,14 @@ class CheckpointOffloadTest {
             Mockito.when(ClientPool.frontendPool.borrowObject(Mockito.any())).thenReturn(client);
             serving.when(Env::getServingEnv).thenReturn(env);
             http.when(() -> HttpURLUtil.getConnectionWithNodeIdent(Mockito.anyString())).thenReturn(conn);
-            controller.run(new ReentrantReadWriteLock());
+            controller.runCheckpoint(new ReentrantReadWriteLock());
+            Assertions.assertEquals(Collections.singletonList("peer"), attempts);
+            Assertions.assertFalse(Files.exists(dir.resolve("image.10")));
+            controller.runCheckpoint(new ReentrantReadWriteLock());
+            Assertions.assertEquals(Arrays.asList("peer", "backup", "peer"), attempts);
+            List<Frontend> ordered = env.getFrontends(null);
+            controller.orderWorkers(ordered, "leader");
+            Assertions.assertSame(peer, ordered.get(0));
             Assertions.assertArrayEquals(bytes, Files.readAllBytes(dir.resolve("image.10")));
             Assertions.assertFalse(Files.exists(dir.resolve("image.20")));
             Assertions.assertEquals(TStatusCode.CANCELLED, controller.finishCheckpoint(result(10)).getStatusCode());
@@ -319,6 +351,7 @@ class CheckpointOffloadTest {
             copy.replayJournal(1500, () -> true);
             Assertions.assertEquals(1024, copy.getReplayedJournalId());
             Mockito.verify(log).read(1, 1500);
+            Mockito.verify(cursor).close();
             Mockito.when(cursor.next()).thenReturn(null);
             Assertions.assertThrows(IllegalStateException.class, () -> copy.replayJournal(1500, () -> false));
             Mockito.when(cursor.next()).thenReturn(Pair.of(1026L, new JournalEntity()));
@@ -357,21 +390,233 @@ class CheckpointOffloadTest {
         Mockito.when(env.getFrontends(null)).thenReturn(members);
         HttpURLConnection conn = Mockito.mock(HttpURLConnection.class);
         Mockito.when(conn.getResponseCode()).thenReturn(200);
-        Mockito.when(conn.getHeaderFieldLong("X-Checkpoint-Version", -1)).thenReturn(-1L, 200L, 200L);
-        Mockito.when(conn.getHeaderFieldLong("id", -1)).thenReturn(200L, 60L, 220L);
+        Mockito.when(conn.getHeaderFieldLong("X-Checkpoint-Version", -1)).thenReturn(-1L, 100L, 200L, 200L);
+        Mockito.when(env.getToken()).thenReturn("test");
+        Mockito.when(conn.getHeaderFieldLong("id", -1)).thenReturn(200L, 200L, 60L, 220L);
         try (MockedStatic<Env> serving = Mockito.mockStatic(Env.class);
                 MockedStatic<HttpURLUtil> http = Mockito.mockStatic(HttpURLUtil.class)) {
             serving.when(Env::getServingEnv).thenReturn(env);
             http.when(() -> HttpURLUtil.getConnectionWithNodeIdent(Mockito.anyString())).thenReturn(conn);
             CheckpointController controller = new CheckpointController();
             ReentrantReadWriteLock lock = new ReentrantReadWriteLock();
-            controller.run(lock);
+            controller.runCheckpoint(lock);
+            controller.runCheckpoint(lock);
             Mockito.verify(env, Mockito.never()).cleanCheckpointJournals(Mockito.anyList(),
                     Mockito.anyLong(), Mockito.anyLong());
-            controller.run(lock);
+            controller.runCheckpoint(lock);
             Mockito.verify(env).cleanCheckpointJournals(members, 5, 60);
-            controller.run(lock);
+            controller.runCheckpoint(lock);
             Mockito.verify(env).cleanCheckpointJournals(members, 5, 100);
+        }
+    }
+
+    @Test
+    void rpcRequiresClusterTokenAndCorrectRole() {
+        Env env = Mockito.mock(Env.class);
+        CheckpointWorker worker = Mockito.mock(CheckpointWorker.class);
+        FrontendServiceImpl rpc = Mockito.mock(FrontendServiceImpl.class, Mockito.CALLS_REAL_METHODS);
+        Mockito.when(env.isReady()).thenReturn(true);
+        Mockito.when(env.getCheckpointWorker()).thenReturn(worker);
+        Mockito.when(env.getToken()).thenReturn("test");
+        TStartCheckpointRequest task = task();
+        Mockito.when(worker.setNextCheckpoint(task)).thenReturn(new TStatus(TStatusCode.OK));
+        try (MockedStatic<Env> serving = Mockito.mockStatic(Env.class)) {
+            serving.when(Env::getServingEnv).thenReturn(env);
+            task.setToken("wrong");
+            Assertions.assertEquals(TStatusCode.CANCELLED, rpc.startCheckpoint(task).getStatusCode());
+            task.setToken("test");
+            Assertions.assertEquals(TStatusCode.OK, rpc.startCheckpoint(task).getStatusCode());
+            Assertions.assertEquals(TStatusCode.CANCELLED, rpc.finishCheckpoint(result(200)).getStatusCode());
+            Mockito.when(env.isMaster()).thenReturn(true);
+            Assertions.assertEquals(TStatusCode.CANCELLED, rpc.startCheckpoint(task).getStatusCode());
+            Mockito.verify(worker).setNextCheckpoint(task);
+        }
+    }
+
+    @Test
+    void disabledAndCloudUseLegacyCheckpoint(@TempDir Path dir) throws Exception {
+        Env env = Mockito.mock(Env.class);
+        EditLog log = Mockito.mock(EditLog.class);
+        Mockito.when(env.getImageDir()).thenReturn(dir.toString());
+        Mockito.when(env.isHttpReady()).thenReturn(true);
+        boolean enabled = Config.enable_checkpoint_offload;
+        String mode = Config.deploy_mode;
+        try (MockedStatic<Env> serving = Mockito.mockStatic(Env.class)) {
+            serving.when(Env::getServingEnv).thenReturn(env);
+            Config.enable_checkpoint_offload = false;
+            Config.deploy_mode = "local";
+            new Checkpoint(log).doCheckpoint();
+            Config.enable_checkpoint_offload = true;
+            Config.deploy_mode = "cloud";
+            new Checkpoint(log).doCheckpoint();
+            Mockito.verify(log, Mockito.times(2)).getFinalizedJournalId();
+            Mockito.verify(env, Mockito.never()).getEpoch();
+        } finally {
+            Config.enable_checkpoint_offload = enabled;
+            Config.deploy_mode = mode;
+        }
+    }
+
+    @Test
+    void startupPreservesWorkerIdentityAndSkipsCloud() throws Exception {
+        Env env = Mockito.mock(Env.class, Mockito.CALLS_REAL_METHODS);
+        boolean enabled = Config.enable_checkpoint_offload;
+        String deployMode = Config.deploy_mode;
+        String cloudId = Config.cloud_unique_id;
+        Field workerId = Env.class.getDeclaredField("checkpointThreadId");
+        workerId.setAccessible(true);
+        long originalId = workerId.getLong(null);
+        try (MockedConstruction<CheckpointWorker> workers = Mockito.mockConstruction(CheckpointWorker.class,
+                (worker, context) -> Mockito.when(worker.getId()).thenReturn(321L))) {
+            Config.enable_checkpoint_offload = false;
+            Config.cloud_unique_id = "";
+            Config.deploy_mode = "local";
+            Deencapsulation.invoke(env, "startCheckpointWorker");
+            Assertions.assertNull(env.getCheckpointWorker());
+            Config.enable_checkpoint_offload = true;
+            Config.deploy_mode = "cloud";
+            Deencapsulation.invoke(env, "startCheckpointWorker");
+            Assertions.assertNull(env.getCheckpointWorker());
+            Config.deploy_mode = "local";
+            Deencapsulation.invoke(env, "startCheckpointWorker");
+            CheckpointWorker original = env.getCheckpointWorker();
+            Deencapsulation.setField(env, "feType", FrontendNodeType.MASTER);
+            Deencapsulation.invoke(env, "startCheckpointWorker");
+            Assertions.assertSame(original, env.getCheckpointWorker());
+            Assertions.assertEquals(1, workers.constructed().size());
+            Mockito.verify(original).start();
+            long id = workerId.getLong(null);
+            Assertions.assertEquals(321, id);
+        } finally {
+            Config.enable_checkpoint_offload = enabled;
+            Config.deploy_mode = deployMode;
+            Config.cloud_unique_id = cloudId;
+            workerId.setLong(null, originalId);
+        }
+    }
+
+    @Test
+    void localWorkerReplaysFromOlderBaseVerifiesAndReusesInstalledImage(@TempDir Path dir) throws Exception {
+        Files.write(dir.resolve("VERSION"), Collections.singletonList("clusterId=1"));
+        Env env = Mockito.mock(Env.class);
+        Env copy = Mockito.mock(Env.class);
+        Env verifier = Mockito.mock(Env.class);
+        EditLog log = Mockito.mock(EditLog.class);
+        BDBHA ha = Mockito.mock(BDBHA.class);
+        Checkpoint checkpointer = Mockito.mock(Checkpoint.class);
+        Frontend leader = new Frontend(FrontendNodeType.FOLLOWER, "leader", "localhost", 10);
+        Mockito.when(env.getNodeName()).thenReturn("leader");
+        Mockito.when(env.getFeByName("leader")).thenReturn(leader);
+        Mockito.when(env.getClusterId()).thenReturn(1);
+        Mockito.when(env.getImageDir()).thenReturn(dir.toString());
+        Mockito.when(env.getEpoch()).thenReturn(5L);
+        Mockito.when(env.isMaster()).thenReturn(true);
+        Mockito.when(env.isReady()).thenReturn(true);
+        Mockito.when(env.getHaProtocol()).thenReturn(ha);
+        Mockito.when(ha.matchesCheckpointTerm(5, "leader")).thenReturn(true);
+        Mockito.when(env.getCheckpointer()).thenReturn(checkpointer);
+        Mockito.when(env.getEditLog()).thenReturn(log);
+        Mockito.when(log.getMinJournalId()).thenReturn(1L);
+        Mockito.when(log.getFinalizedJournalId()).thenReturn(10L);
+        Mockito.when(copy.getReplayedJournalId()).thenReturn(0L, 10L);
+        Mockito.when(verifier.getReplayedJournalId()).thenReturn(10L);
+        Mockito.doAnswer(call -> {
+            File file = call.getArgument(0);
+            writeImage(file.toPath());
+            return null;
+        }).when(copy).saveImage(Mockito.any(), Mockito.eq(10L));
+
+        MetaContext previous = MetaContext.get();
+        new MetaContext().setThreadLocalInfo();
+        try (MockedStatic<Env> serving = Mockito.mockStatic(Env.class);
+                MockedStatic<VariableMgr> variables = Mockito.mockStatic(VariableMgr.class)) {
+            serving.when(Env::getServingEnv).thenReturn(env);
+            serving.when(Env::isOffloadReplay).thenReturn(true);
+            serving.when(Env::getCurrentEnv).thenReturn(copy, verifier);
+            CheckpointWorker worker = new CheckpointWorker();
+            TStartCheckpointRequest task = new TStartCheckpointRequest(5, 1, "leader", "leader", 5, 10,
+                    System.currentTimeMillis() + 60000, 1, FeConstants.meta_version, "test");
+            Assertions.assertEquals(TStatusCode.OK, worker.setNextCheckpoint(task).getStatusCode());
+            Assertions.assertFalse(worker.isIdle());
+            worker.runAfterCatalogReady();
+            worker.runAfterCatalogReady();
+            Assertions.assertTrue(worker.isIdle());
+            Assertions.assertTrue(Files.exists(dir.resolve("image.10")));
+            Mockito.verify(copy).replayJournal(Mockito.eq(10L), Mockito.any());
+            Mockito.verify(checkpointer).finishCheckpoint(Mockito.argThat(r -> r.taskId == 1
+                    && r.status.getStatusCode() == TStatusCode.OK && r.imageVersion == 10));
+            Assertions.assertEquals(TStatusCode.CANCELLED, worker.setNextCheckpoint(task).getStatusCode());
+
+            task.setTaskId(2);
+            Assertions.assertEquals(TStatusCode.OK, worker.setNextCheckpoint(task).getStatusCode());
+            worker.runAfterCatalogReady();
+            Mockito.verify(verifier, Mockito.times(2)).loadImage(Mockito.anyString());
+            Mockito.verify(checkpointer).finishCheckpoint(Mockito.argThat(r -> r.taskId == 2
+                    && r.status.getStatusCode() == TStatusCode.OK));
+            task.setTaskId(3);
+            task.setTarget(9);
+            Assertions.assertEquals(TStatusCode.OK, worker.setNextCheckpoint(task).getStatusCode());
+            worker.runAfterCatalogReady();
+            Mockito.verify(checkpointer).finishCheckpoint(Mockito.argThat(r -> r.taskId == 3
+                    && r.status.getStatusCode() != TStatusCode.OK));
+            Mockito.verify(copy).saveImage(Mockito.any(), Mockito.anyLong());
+            serving.verify(Env::destroyCheckpoint, Mockito.times(3));
+            variables.verify(VariableMgr::destroyDefaultSessionVariableForCkpt, Mockito.times(3));
+
+            task.setTaskId(4);
+            task.setTarget(10);
+            Assertions.assertEquals(TStatusCode.OK, worker.setNextCheckpoint(task).getStatusCode());
+            Mockito.when(env.getEpoch()).thenReturn(6L);
+            worker.runAfterCatalogReady();
+            Mockito.verify(checkpointer, Mockito.times(3)).finishCheckpoint(Mockito.any());
+        } finally {
+            MetaContext.remove();
+            if (previous != null) {
+                previous.setThreadLocalInfo();
+            }
+        }
+    }
+
+    @Test
+    void membershipChangeOrBusyWorkerPreventsDeletion() throws Exception {
+        Env env = Mockito.mock(Env.class, Mockito.CALLS_REAL_METHODS);
+        CheckpointWorker worker = Mockito.mock(CheckpointWorker.class);
+        BDBHA ha = Mockito.mock(BDBHA.class);
+        EditLog log = Mockito.mock(EditLog.class);
+        Frontend peer = new Frontend(FrontendNodeType.FOLLOWER, "peer", "localhost", 10);
+        ConcurrentHashMap<String, Frontend> members = new ConcurrentHashMap<>();
+        members.put("peer", peer);
+        Deencapsulation.setField(env, "lock", new MonitoredReentrantLock(true));
+        Deencapsulation.setField(env, "nodeName", "leader");
+        Deencapsulation.setField(env, "epoch", 5L);
+        Deencapsulation.setField(env, "checkpointWorker", worker);
+        Deencapsulation.setField(env, "haProtocol", ha);
+        Deencapsulation.setField(env, "frontends", members);
+        env.setEditLog(log);
+        Mockito.doReturn(true).when(env).isMaster();
+        Mockito.when(ha.matchesCheckpointTerm(5, "leader")).thenReturn(true);
+        List<Frontend> snapshot = Collections.singletonList(peer);
+        Assertions.assertThrows(IOException.class, () -> env.cleanCheckpointJournals(snapshot, 5, 100));
+        Mockito.when(worker.isIdle()).thenReturn(true);
+        members.put("peer", new Frontend(FrontendNodeType.FOLLOWER, "peer", "localhost", 10));
+        Assertions.assertThrows(IOException.class, () -> env.cleanCheckpointJournals(snapshot, 5, 100));
+        members.put("peer", peer);
+        Assertions.assertThrows(IOException.class, () -> env.cleanCheckpointJournals(snapshot, 4, 100));
+        Mockito.verify(log, Mockito.never()).deleteJournals(Mockito.anyLong());
+        env.cleanCheckpointJournals(snapshot, 5, 100);
+        Mockito.verify(log).deleteJournals(101);
+    }
+
+    @Test
+    void constraintReplayErrorsCannotBePublished() {
+        Env copy = Mockito.mock(Env.class);
+        JournalEntity entry = new JournalEntity();
+        try (MockedStatic<Env> env = Mockito.mockStatic(Env.class)) {
+            env.when(Env::isOffloadReplay).thenReturn(true);
+            for (short operation : new short[] {OperationType.OP_ADD_CONSTRAINT, OperationType.OP_DROP_CONSTRAINT}) {
+                entry.setOpCode(operation);
+                Assertions.assertThrows(IllegalStateException.class, () -> EditLog.loadJournal(copy, 1L, entry));
+            }
         }
     }
 
