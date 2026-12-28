@@ -139,10 +139,7 @@ class CheckpointOffloadTest {
     }
 
     @Test
-    void progressiveTargetAndHeapLimits() throws Exception {
-        Assertions.assertEquals(300, CheckpointController.checkpointTarget(100, 300, 0));
-        Assertions.assertEquals(110, CheckpointController.checkpointTarget(100, 300, 10));
-        Assertions.assertEquals(300, CheckpointController.checkpointTarget(100, 300, Long.MAX_VALUE));
+    void checkpointHeapLimits() throws Exception {
         int soft = Config.checkpoint_offload_stop_heap_percent;
         Assertions.assertFalse(CheckpointWorker.shouldStop(soft - 1));
         Assertions.assertTrue(CheckpointWorker.shouldStop(soft));
@@ -313,10 +310,13 @@ class CheckpointOffloadTest {
             CheckpointWorker worker = Mockito.mock(CheckpointWorker.class);
             Mockito.when(env.getCheckpointWorker()).thenReturn(worker);
             Mockito.when(worker.isIdle()).thenReturn(true);
-            Mockito.when(env.getReplayedJournalId()).thenReturn(9L, 10L);
+            Mockito.when(env.getReplayedJournalId()).thenReturn(9L);
+            Mockito.when(env.getJournalLimitForImageInstall()).thenCallRealMethod();
             Assertions.assertNotEquals(0, putResponse(service, request, response).getCode());
             Assertions.assertNotEquals(0, putResponse(service, request, response).getCode());
+            Deencapsulation.setField(env, "activeReplayTarget", 10L);
             Assertions.assertEquals("10", putResponse(service, request, response).getData());
+            Assertions.assertEquals(9L, env.getReplayedJournalId());
             Mockito.verify(env, Mockito.never()).getMaxJournalId();
             Assertions.assertTrue(Files.exists(image));
         }
@@ -424,6 +424,33 @@ class CheckpointOffloadTest {
         } finally {
             ClientPool.frontendPool = original;
         }
+    }
+
+    @Test
+    void imageInstallUsesOnlyActiveLocalReplayTarget() {
+        Env env = Mockito.mock(Env.class, Mockito.CALLS_REAL_METHODS);
+        EditLog log = Mockito.mock(EditLog.class);
+        JournalCursor cursor = Mockito.mock(JournalCursor.class);
+        Deencapsulation.setField(env, "replayedJournalId", new AtomicLong(10500));
+        env.setEditLog(log);
+        Mockito.when(log.getMaxJournalId()).thenReturn(11048L);
+        Mockito.when(log.read(10501, 11048)).thenReturn(cursor);
+        Mockito.when(cursor.next()).thenAnswer(call -> {
+            Assertions.assertEquals(11048L, env.getJournalLimitForImageInstall());
+            Assertions.assertEquals(10500L, env.getReplayedJournalId());
+            throw new IllegalStateException("replay interrupted");
+        });
+        Assertions.assertThrows(IllegalStateException.class, () -> env.replayJournal(-1));
+        Assertions.assertEquals(10500L, env.getJournalLimitForImageInstall());
+        Mockito.verify(cursor).next();
+        JournalCursor explicit = Mockito.mock(JournalCursor.class);
+        Mockito.when(log.read(10501, 12000)).thenReturn(explicit);
+        Mockito.when(explicit.next()).thenAnswer(call -> {
+            Assertions.assertEquals(10500L, env.getJournalLimitForImageInstall());
+            return null;
+        });
+        Assertions.assertFalse(env.replayJournal(12000));
+        Assertions.assertEquals(10500L, env.getJournalLimitForImageInstall());
     }
 
     @Test

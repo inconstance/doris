@@ -27,7 +27,8 @@ FE network. The existing FE RPC and HTTP transports do not add encryption here.
    Offload transfers verify SHA-256 while writing, with a 30 MiB/s read limit.
    The signed /put request binds the leader, recipient, epoch, version and digest.
 5. Every round, /put confirms the requested version in the Doris response body.
-   A peer behind that version rejects the request for this round. It downloads only
+   A peer can install up to the local JE target of its active replay even while
+   applying earlier entries. Outside replay it uses its applied position. It downloads only
    missing images and syncs the directory before confirming an existing image,
    including after a failed sync following rename. The leader reuses only the digest
    of its immutable file. Once all peers confirm, it reads live progress through
@@ -42,7 +43,6 @@ FE network. The existing FE RPC and HTTP transports do not add encryption here.
 
 | Setting | Default | Effect |
 | --- | ---: | --- |
-| checkpoint_offload_max_entries | 0 | Cap the advance from the leader's base. Zero disables the cap. |
 | checkpoint_offload_stop_heap_percent | 55 | Stop after a complete batch of 1024 records. Zero disables soft stops. |
 | metadata_checkpoint_memory_threshold | existing FE setting | Abort above or at the hard heap threshold. |
 | checkpoint_offload_min_free_mb | 512 | Local free-space guard. |

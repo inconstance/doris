@@ -441,6 +441,7 @@ public class Env {
     protected String token;
     // For checkpoint and observer memory replayed marker
     protected AtomicLong replayedJournalId;
+    private volatile long activeReplayTarget;
 
     private static Env CHECKPOINT = null;
     private static volatile long checkpointThreadId = -1;
@@ -3259,9 +3260,13 @@ public class Env {
             return false;
         }
 
+        if (toJournalId == -1) {
+            activeReplayTarget = newToJournalId;
+        }
         try {
             return replayJournalEntries(cursor, newToJournalId, stopAfterBatch);
         } finally {
+            activeReplayTarget = 0;
             if (stopAfterBatch != null) {
                 cursor.close();
             }
@@ -5391,6 +5396,11 @@ public class Env {
 
     public DictionaryManager getDictionaryManager() {
         return this.dictionaryManager;
+    }
+
+    // Only the automatic replay loop derives its target from local JE. Never use this bound for deletion.
+    public long getJournalLimitForImageInstall() {
+        return Math.max(activeReplayTarget, getReplayedJournalId());
     }
 
     public long getReplayedJournalId() {

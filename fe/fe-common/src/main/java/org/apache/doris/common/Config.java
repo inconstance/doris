@@ -3283,10 +3283,6 @@ public class Config extends ConfigBase {
     @ConfField
     public static boolean enable_checkpoint_offload = false;
 
-    // Maximum number of entries per published image, zero means unlimited.
-    @ConfField
-    public static long checkpoint_offload_max_entries = 0;
-
     @ConfField
     public static int checkpoint_offload_timeout_seconds = 600;
 

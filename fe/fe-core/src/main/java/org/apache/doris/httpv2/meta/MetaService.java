@@ -224,8 +224,7 @@ public class MetaService extends RestBaseController {
                 expected.getBytes(StandardCharsets.US_ASCII))) {
             throw new IOException("Invalid checkpoint installation signature");
         }
-        // Never open JE databases on the HTTP thread. A lagging member can retry next round.
-        if (version <= 0 || version > env.getReplayedJournalId() || !env.getCheckpointWorker().isIdle()) {
+        if (version <= 0 || version > env.getJournalLimitForImageInstall() || !env.getCheckpointWorker().isIdle()) {
             throw new IOException("Peer not ready to install checkpoint " + version);
         }
         if (MetaHelper.downloadImage(env, leader, version, digest,

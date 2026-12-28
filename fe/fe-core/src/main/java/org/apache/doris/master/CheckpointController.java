@@ -61,8 +61,7 @@ final class CheckpointController {
         long base = new Storage(env.getImageDir()).getLatestImageSeq();
         long finalized = env.getEditLog().getFinalizedJournalId();
         if (finalized > base) {
-            long target = checkpointTarget(base, finalized, Config.checkpoint_offload_max_entries);
-            createImage(env, epoch, base, target);
+            createImage(env, epoch, base, finalized);
         }
 
         // A failed attempt may still have installed an image before losing the callback.
@@ -90,10 +89,6 @@ final class CheckpointController {
         } finally {
             backupLock.writeLock().unlock();
         }
-    }
-
-    static long checkpointTarget(long base, long finalized, long limit) {
-        return limit > 0 && finalized - base > limit ? base + limit : finalized;
     }
 
     private void createImage(Env env, long epoch, long base, long target)
