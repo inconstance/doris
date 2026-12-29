@@ -48,6 +48,11 @@ FE network. The existing FE RPC and HTTP transports do not add encryption here.
 | checkpoint_offload_min_free_mb | 512 | Local free-space guard. |
 | checkpoint_offload_timeout_seconds | 600 | Deadline per attempt. |
 
+A replica rejecting admission for memory pressure schedules recovery on its worker.
+The serving Env can evict cold tables before requesting GC at the configured consecutive
+failure count (`checkpoint_manual_gc_threshold`, zero disables GC). The leader skips both.
+Admission is retried on the next request.
+
 Soft stops must advance the leader's base. Missing records and premature EOF fail the attempt.
 A single large record, image serialization or reload can exhaust memory between checks.
 Deadlines are cooperative. An interrupted transfer can leave a valid newer image on the worker.

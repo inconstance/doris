@@ -47,6 +47,8 @@ public final class CheckpointWorker extends MasterDaemon {
     private static final Logger LOG = LogManager.getLogger(CheckpointWorker.class);
     private TStartCheckpointRequest pendingTask;
     private boolean running;
+    private boolean recoveryRequested;
+    private int memoryNotEnoughCount;
     private long lastEpoch;
     private long lastTaskId;
 
@@ -58,50 +60,60 @@ public final class CheckpointWorker extends MasterDaemon {
     }
 
     public synchronized boolean isIdle() {
-        return pendingTask == null && !running;
+        return pendingTask == null && !running && !recoveryRequested;
     }
 
     public TStatus setNextCheckpoint(TStartCheckpointRequest task) {
         Env env = Env.getServingEnv();
         try {
             validateRequest(env, task);
-            checkAdmission();
             checkDiskSpace(env);
         } catch (IOException e) {
             LOG.warn("Rejected checkpoint {}: {}", task.taskId, e.getMessage());
             return new TStatus(TStatusCode.CANCELLED);
         }
+        boolean admitted = canStart(Checkpoint.getMemoryUsedPercent());
         synchronized (this) {
             if (!isIdle() || task.epoch < lastEpoch || (task.epoch == lastEpoch && task.taskId <= lastTaskId)) {
                 return new TStatus(TStatusCode.CANCELLED);
             }
             lastEpoch = task.epoch;
             lastTaskId = task.taskId;
+            if (!admitted) {
+                // Reject immediately so the controller can try another FE while this worker reclaims memory.
+                recoveryRequested = !env.isMaster();
+                return new TStatus(TStatusCode.CANCELLED);
+            }
             pendingTask = task;
         }
         return new TStatus(TStatusCode.OK);
     }
 
-    private synchronized TStartCheckpointRequest takePendingTask() {
-        TStartCheckpointRequest task = pendingTask;
-        if (task != null) {
-            pendingTask = null;
-            running = true;
-        }
-        return task;
-    }
-
     @Override
     protected void runAfterCatalogReady() {
-        TStartCheckpointRequest task = takePendingTask();
-        if (task == null) {
-            return;
+        TStartCheckpointRequest task;
+        synchronized (this) {
+            if (pendingTask == null && !recoveryRequested) {
+                return;
+            }
+            task = pendingTask;
+            pendingTask = null;
+            recoveryRequested = false;
+            running = true;
         }
         Env env = Env.getServingEnv();
         TFinishCheckpointRequest result;
         try {
+            if (task == null) {
+                recoverMemory(env);
+                return;
+            }
             result = createImage(env, task);
         } catch (Exception e) {
+            if (task == null) {
+                LOG.warn("Cannot reclaim checkpoint memory", e);
+                return;
+            }
             LOG.warn("Checkpoint {} at epoch {} failed", task.taskId, task.epoch, e);
             result = new TFinishCheckpointRequest(task.epoch, task.taskId, task.worker,
                     new TStatus(TStatusCode.INTERNAL_ERROR), env.getToken());
@@ -118,7 +130,11 @@ public final class CheckpointWorker extends MasterDaemon {
             throw new IllegalStateException("Wrong checkpoint thread");
         }
         checkEpochAndDeadline(env, task);
-        checkAdmission();
+        if (!canStart(Checkpoint.getMemoryUsedPercent())) {
+            recoverMemory(env);
+            throw new IOException("Insufficient memory to start checkpoint");
+        }
+        memoryNotEnoughCount = 0;
         checkDiskSpace(env);
         Path dir = Paths.get(env.getImageDir());
         Storage storage = new Storage(env.getImageDir());
@@ -259,9 +275,20 @@ public final class CheckpointWorker extends MasterDaemon {
         }
     }
 
-    private void checkAdmission() throws IOException {
-        if (!canStart(Checkpoint.getMemoryUsedPercent())) {
-            throw new IOException("Insufficient memory to start checkpoint");
+    void recoverMemory(Env env) {
+        if (env.isMaster() || canStart(Checkpoint.getMemoryUsedPercent())) {
+            memoryNotEnoughCount = 0;
+            return;
+        }
+        env.releaseMemoryForCheckpoint();
+        if (canStart(Checkpoint.getMemoryUsedPercent())) {
+            memoryNotEnoughCount = 0;
+        } else if (++memoryNotEnoughCount == Config.checkpoint_manual_gc_threshold && !env.isMaster()) {
+            LOG.warn("Requesting GC after {} checkpoint memory rejections", memoryNotEnoughCount);
+            System.gc();
+            if (canStart(Checkpoint.getMemoryUsedPercent())) {
+                memoryNotEnoughCount = 0;
+            }
         }
     }
 

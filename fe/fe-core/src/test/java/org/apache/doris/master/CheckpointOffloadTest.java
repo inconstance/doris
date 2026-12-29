@@ -154,6 +154,22 @@ class CheckpointOffloadTest {
     }
 
     @Test
+    void replicaReclaimsMemoryBeforeGcAndLeaderSkipsRecovery() {
+        Env env = Mockito.mock(Env.class);
+        CheckpointWorker worker = new CheckpointWorker();
+        try (MockedStatic<Checkpoint> stats = Mockito.mockStatic(Checkpoint.class)) {
+            stats.when(Checkpoint::getMemoryUsedPercent).thenReturn(78L, 74L, 77L, 68L);
+            worker.recoverMemory(env);
+            Assertions.assertEquals(1, (int) Deencapsulation.getField(worker, "memoryNotEnoughCount"));
+            worker.recoverMemory(env);
+            Assertions.assertEquals(0, (int) Deencapsulation.getField(worker, "memoryNotEnoughCount"));
+            Mockito.when(env.isMaster()).thenReturn(true);
+            worker.recoverMemory(env);
+            Mockito.verify(env, Mockito.times(2)).releaseMemoryForCheckpoint();
+        }
+    }
+
+    @Test
     void rejectsOldLeaderAndPromotedWorker(@TempDir Path dir) throws Exception {
         Env serving = Mockito.mock(Env.class);
         BDBHA ha = Mockito.mock(BDBHA.class);

@@ -1095,6 +1095,10 @@ public class Env {
         return checkpointWorker;
     }
 
+    // Called on the replica worker before explicit GC. Implementations may evict cold tables.
+    public void releaseMemoryForCheckpoint() {
+    }
+
     private synchronized void startCheckpointWorker() {
         if (checkpointWorker == null && Config.enable_checkpoint_offload && Config.isNotCloudMode()) {
             CheckpointWorker worker = new CheckpointWorker();
