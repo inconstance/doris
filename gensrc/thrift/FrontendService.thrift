@@ -830,6 +830,24 @@ struct TDiskInfo {
     8: required string mountedOn
 }
 
+enum TCheckpointStage {
+    QUEUED = 1,
+    LOADING = 2,
+    REPLAYING = 3,
+    POST_PROCESSING = 4,
+    SAVING = 5,
+    VERIFYING = 6,
+    PUBLISHING = 7,
+    CHECKSUM = 8
+}
+
+struct TCheckpointProgress {
+    1: required i64 epoch
+    2: required i64 taskId
+    3: required TCheckpointStage stage
+    4: required i64 position
+}
+
 struct TFrontendPingFrontendResult {
     1: required TFrontendPingFrontendStatusCode status
     2: required string msg
@@ -842,6 +860,7 @@ struct TFrontendPingFrontendResult {
     9: optional i64 processUUID
     10: optional i32 arrowFlightSqlPort
     11: optional double heapUsedPercent
+    12: optional TCheckpointProgress checkpointProgress
 }
 
 struct TPropertyVal {

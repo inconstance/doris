@@ -20,6 +20,7 @@ package org.apache.doris.persist.meta;
 import org.apache.doris.catalog.Env;
 import org.apache.doris.common.Reference;
 import org.apache.doris.common.io.CountingDataOutputStream;
+import org.apache.doris.master.CheckpointWorker;
 
 import com.google.common.collect.Lists;
 import org.apache.logging.log4j.LogManager;
@@ -103,8 +104,8 @@ public class MetaWriter {
         long startPosition = MetaHeader.write(imageFile);
         List<MetaIndex> metaIndices = Lists.newArrayList();
         FileOutputStream imageFileOut = new FileOutputStream(imageFile, true);
-        try (CountingDataOutputStream dos = new CountingDataOutputStream(new BufferedOutputStream(imageFileOut),
-                startPosition)) {
+        try (CountingDataOutputStream dos = new CountingDataOutputStream(
+                new BufferedOutputStream(CheckpointWorker.trackWrite(imageFileOut)), startPosition)) {
             writer.setDelegate(dos, metaIndices);
             long replayedJournalId = env.getReplayedJournalId();
             // 1. write header first

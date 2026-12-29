@@ -26,6 +26,8 @@ import org.apache.doris.persist.MetaCleaner;
 import org.apache.doris.persist.Storage;
 import org.apache.doris.system.Frontend;
 import org.apache.doris.thrift.FrontendService;
+import org.apache.doris.thrift.TCheckpointProgress;
+import org.apache.doris.thrift.TCheckpointStage;
 import org.apache.doris.thrift.TFinishCheckpointRequest;
 import org.apache.doris.thrift.TNetworkAddress;
 import org.apache.doris.thrift.TStartCheckpointRequest;
@@ -241,6 +243,10 @@ final class CheckpointController {
         private final TStartCheckpointRequest task;
         private final CompletableFuture<TFinishCheckpointRequest> completion = new CompletableFuture<>();
 
+        private TCheckpointProgress lastProgress;
+        private long lastAdvanceNs = System.nanoTime();
+        private long missingSinceNs = -1;
+
         Attempt(TStartCheckpointRequest task) {
             this.task = task;
         }
@@ -269,6 +275,31 @@ final class CheckpointController {
             }
         }
 
+        void checkProgress(TCheckpointProgress progress, long nowNs) throws IOException {
+            if (progress == null || progress.epoch != task.epoch || progress.taskId != task.taskId) {
+                // Allow stale samples at submission and idle samples racing the completion RPC.
+                if (missingSinceNs == -1) {
+                    missingSinceNs = nowNs;
+                }
+                if (nowNs - missingSinceNs >= TimeUnit.SECONDS.toNanos(3L * Config.heartbeat_interval_second)) {
+                    throw new IOException("Worker no longer reports checkpoint " + task.taskId);
+                }
+                return;
+            }
+            missingSinceNs = -1;
+            if (lastProgress == null || progress.stage != lastProgress.stage
+                    || progress.position > lastProgress.position) {
+                lastProgress = progress;
+                lastAdvanceNs = nowNs;
+            }
+            // Post-processing has no reliable work counter. The overall deadline still applies.
+            int timeout = Config.checkpoint_offload_progress_timeout_seconds;
+            if (progress.stage != TCheckpointStage.POST_PROCESSING && timeout > 0
+                    && nowNs - lastAdvanceNs >= TimeUnit.SECONDS.toNanos(timeout)) {
+                throw new IOException("No progress on " + progress);
+            }
+        }
+
         TFinishCheckpointRequest waitForCheckpoint(Env env) throws Exception {
             while (true) {
                 checkLeadership(env);
@@ -281,7 +312,14 @@ final class CheckpointController {
                     }
                     return result;
                 } catch (TimeoutException waiting) {
-                    // Recheck leadership while the worker is replaying.
+                    Frontend worker = env.getFeByName(task.worker);
+                    if (task.worker.equals(task.leader)) {
+                        checkProgress(env.getCheckpointWorker().getProgress(), System.nanoTime());
+                    } else if (worker == null || !worker.isAlive()) {
+                        throw new IOException("Checkpoint worker unavailable: " + task.worker);
+                    } else {
+                        checkProgress(worker.getCheckpointProgress(), System.nanoTime());
+                    }
                 }
             }
         }

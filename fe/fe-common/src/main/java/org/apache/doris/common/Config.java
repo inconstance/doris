@@ -3283,8 +3283,11 @@ public class Config extends ConfigBase {
     @ConfField
     public static boolean enable_checkpoint_offload = false;
 
-    @ConfField
-    public static int checkpoint_offload_timeout_seconds = 600;
+    @ConfField(mutable = true)
+    public static int checkpoint_offload_timeout_seconds = 24 * 3600;
+
+    @ConfField(mutable = true)
+    public static int checkpoint_offload_progress_timeout_seconds = 600;
 
     @ConfField
     public static int checkpoint_offload_min_free_mb = 512;

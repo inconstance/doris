@@ -27,26 +27,34 @@ import org.apache.doris.persist.EditLog;
 import org.apache.doris.persist.MetaCleaner;
 import org.apache.doris.persist.Storage;
 import org.apache.doris.qe.VariableMgr;
+import org.apache.doris.thrift.TCheckpointProgress;
+import org.apache.doris.thrift.TCheckpointStage;
 import org.apache.doris.thrift.TFinishCheckpointRequest;
 import org.apache.doris.thrift.TStartCheckpointRequest;
 import org.apache.doris.thrift.TStatus;
 import org.apache.doris.thrift.TStatusCode;
 
 import org.apache.commons.io.FileUtils;
+import org.apache.commons.io.input.CountingInputStream;
+import org.apache.commons.io.output.CountingOutputStream;
 import org.apache.logging.log4j.LogManager;
 import org.apache.logging.log4j.Logger;
 
 import java.io.IOException;
+import java.io.InputStream;
+import java.io.OutputStream;
 import java.io.UncheckedIOException;
 import java.nio.file.Files;
 import java.nio.file.Path;
 import java.nio.file.Paths;
+import java.util.function.LongSupplier;
 
 /** The only thread allowed to create a checkpoint Env, including after promotion. */
 public final class CheckpointWorker extends MasterDaemon {
     private static final Logger LOG = LogManager.getLogger(CheckpointWorker.class);
     private TStartCheckpointRequest pendingTask;
-    private boolean running;
+    private TCheckpointStage stage;
+    private volatile LongSupplier position;
     private boolean recoveryRequested;
     private int memoryNotEnoughCount;
     private long lastEpoch;
@@ -60,7 +68,40 @@ public final class CheckpointWorker extends MasterDaemon {
     }
 
     public synchronized boolean isIdle() {
-        return pendingTask == null && !running && !recoveryRequested;
+        return pendingTask == null && stage == null && !recoveryRequested;
+    }
+
+    public synchronized TCheckpointProgress getProgress() {
+        if (stage == null) {
+            return null;
+        }
+        return new TCheckpointProgress(lastEpoch, lastTaskId, stage, position == null ? 0 : position.getAsLong());
+    }
+
+    private synchronized void setStage(TCheckpointStage stage) {
+        this.stage = stage;
+        position = null;
+    }
+
+    // Count below buffering so the heartbeat never has to query the filesystem.
+    public static InputStream trackRead(InputStream in) {
+        if (Thread.currentThread() instanceof CheckpointWorker) {
+            CheckpointWorker worker = (CheckpointWorker) Thread.currentThread();
+            CountingInputStream counter = new CountingInputStream(in);
+            worker.position = counter::getByteCount;
+            return counter;
+        }
+        return in;
+    }
+
+    public static OutputStream trackWrite(OutputStream out) {
+        if (Thread.currentThread() instanceof CheckpointWorker) {
+            CheckpointWorker worker = (CheckpointWorker) Thread.currentThread();
+            CountingOutputStream counter = new CountingOutputStream(out);
+            worker.position = counter::getByteCount;
+            return counter;
+        }
+        return out;
     }
 
     public TStatus setNextCheckpoint(TStartCheckpointRequest task) {
@@ -85,6 +126,7 @@ public final class CheckpointWorker extends MasterDaemon {
                 return new TStatus(TStatusCode.CANCELLED);
             }
             pendingTask = task;
+            setStage(TCheckpointStage.QUEUED);
         }
         return new TStatus(TStatusCode.OK);
     }
@@ -98,8 +140,6 @@ public final class CheckpointWorker extends MasterDaemon {
             }
             task = pendingTask;
             pendingTask = null;
-            recoveryRequested = false;
-            running = true;
         }
         Env env = Env.getServingEnv();
         TFinishCheckpointRequest result;
@@ -119,7 +159,8 @@ public final class CheckpointWorker extends MasterDaemon {
                     new TStatus(TStatusCode.INTERNAL_ERROR), env.getToken());
         } finally {
             synchronized (this) {
-                running = false;
+                recoveryRequested = false;
+                setStage(null);
             }
         }
         finishCheckpoint(env, task, result);
@@ -157,6 +198,7 @@ public final class CheckpointWorker extends MasterDaemon {
                 new TStatus(TStatusCode.OK), env.getToken());
         result.setImageVersion(version);
         if (!task.worker.equals(task.leader)) {
+            setStage(TCheckpointStage.CHECKSUM);
             result.setSha256(MetaHelper.imageDigest(dir.resolve("image." + version)));
         }
         return result;
@@ -169,6 +211,7 @@ public final class CheckpointWorker extends MasterDaemon {
             long version = saveCheckpointImage(env, task, stage, local);
             checkEpochAndDeadline(env, task);
             verifyImage(env, stage, version);
+            setStage(TCheckpointStage.PUBLISHING);
             Storage.publishImage(stage.resolve("image." + version), version, local,
                     () -> checkEpochAndDeadline(env, task));
             return version;
@@ -182,14 +225,17 @@ public final class CheckpointWorker extends MasterDaemon {
             VariableMgr.createDefaultSessionVariableForCkpt();
             Env copy = Env.getCurrentEnv();
             copy.setEditLog(env.getEditLog());
+            setStage(TCheckpointStage.LOADING);
             copy.loadImage(env.getImageDir());
             if (copy.getReplayedJournalId() != local) {
                 throw new IOException("Checkpoint base changed");
             }
             long version = replayJournal(env, task, copy);
+            setStage(TCheckpointStage.POST_PROCESSING);
             copy.postProcessAfterMetadataReplayed(false);
             checkEpochAndDeadline(env, task);
             checkDiskSpace(env);
+            setStage(TCheckpointStage.SAVING);
             copy.saveImage(stage.resolve("image." + version).toFile(), version);
             return version;
         } finally {
@@ -202,6 +248,8 @@ public final class CheckpointWorker extends MasterDaemon {
         if (shouldStop(Checkpoint.getMemoryUsedPercent())) {
             throw new IOException("Checkpoint memory limit reached before replay");
         }
+        setStage(TCheckpointStage.REPLAYING);
+        position = copy::getReplayedJournalId;
         copy.replayJournal(task.target, () -> {
             try {
                 checkEpochAndDeadline(env, task);
@@ -225,6 +273,7 @@ public final class CheckpointWorker extends MasterDaemon {
             if (verifier == env) {
                 throw new IllegalStateException("Serving Env cannot verify checkpoint images");
             }
+            setStage(TCheckpointStage.VERIFYING);
             verifier.loadImage(dir.toString());
             if (verifier.getReplayedJournalId() != version) {
                 throw new IOException("Unexpected reloaded image version");

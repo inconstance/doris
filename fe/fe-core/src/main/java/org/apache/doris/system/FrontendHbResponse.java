@@ -20,6 +20,7 @@ package org.apache.doris.system;
 import org.apache.doris.common.io.Writable;
 import org.apache.doris.service.ExecuteEnv;
 import org.apache.doris.service.FeDiskInfo;
+import org.apache.doris.thrift.TCheckpointProgress;
 
 import com.google.gson.annotations.SerializedName;
 
@@ -46,8 +47,18 @@ public class FrontendHbResponse extends HeartbeatResponse implements Writable {
     private List<FeDiskInfo> diskInfos;
     private transient double heapUsedPercent;
 
+    private transient volatile TCheckpointProgress checkpointProgress;
+
+    public TCheckpointProgress getCheckpointProgress() {
+        return checkpointProgress;
+    }
+
     public double getHeapUsedPercent() {
         return heapUsedPercent;
+    }
+
+    public void setCheckpointProgress(TCheckpointProgress progress) {
+        checkpointProgress = progress;
     }
 
     public void setHeapUsedPercent(double heapUsedPercent) {

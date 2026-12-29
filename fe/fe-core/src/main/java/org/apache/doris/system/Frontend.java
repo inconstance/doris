@@ -27,6 +27,7 @@ import org.apache.doris.persist.gson.GsonUtils;
 import org.apache.doris.service.FeDiskInfo;
 import org.apache.doris.system.HeartbeatResponse.HbStatus;
 import org.apache.doris.system.SystemInfoService.HostInfo;
+import org.apache.doris.thrift.TCheckpointProgress;
 
 import com.google.gson.annotations.SerializedName;
 
@@ -64,6 +65,12 @@ public class Frontend implements Writable {
 
     private volatile boolean isAlive = false;
     private transient volatile double heapUsedPercent;
+
+    private transient volatile TCheckpointProgress checkpointProgress;
+
+    public TCheckpointProgress getCheckpointProgress() {
+        return checkpointProgress;
+    }
 
     public double getHeapUsedPercent() {
         return heapUsedPercent;
@@ -204,6 +211,7 @@ public class Frontend implements Writable {
         }
         if (!isReplay && isAlive) {
             heapUsedPercent = hbResponse.getHeapUsedPercent();
+            checkpointProgress = hbResponse.getCheckpointProgress();
         }
         return isChanged;
     }

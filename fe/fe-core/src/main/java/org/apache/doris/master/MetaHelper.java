@@ -239,7 +239,7 @@ public class MetaHelper {
     }
 
     static String imageDigest(Path file) throws IOException {
-        try (InputStream in = Files.newInputStream(file)) {
+        try (InputStream in = CheckpointWorker.trackRead(Files.newInputStream(file))) {
             return DigestUtils.sha256Hex(in);
         }
     }

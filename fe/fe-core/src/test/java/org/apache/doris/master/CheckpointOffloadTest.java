@@ -45,6 +45,8 @@ import org.apache.doris.service.FrontendServiceImpl;
 import org.apache.doris.system.Frontend;
 import org.apache.doris.system.FrontendHbResponse;
 import org.apache.doris.thrift.FrontendService;
+import org.apache.doris.thrift.TCheckpointProgress;
+import org.apache.doris.thrift.TCheckpointStage;
 import org.apache.doris.thrift.TFinishCheckpointRequest;
 import org.apache.doris.thrift.TFrontendPingFrontendResult;
 import org.apache.doris.thrift.TFrontendPingFrontendStatusCode;
@@ -189,7 +191,17 @@ class CheckpointOffloadTest {
             BDBHA.checkCheckpointEpoch(serving, 5, "leader");
             Assertions.assertThrows(IOException.class, () -> BDBHA.checkCheckpointEpoch(serving, 4, "leader"));
             CheckpointWorker worker = new CheckpointWorker();
-            Assertions.assertEquals(TStatusCode.OK, worker.setNextCheckpoint(task()).getStatusCode());
+            try (MockedStatic<Checkpoint> stats = Mockito.mockStatic(Checkpoint.class)) {
+                stats.when(Checkpoint::getMemoryUsedPercent).thenReturn(80L);
+                TStartCheckpointRequest rejected = task();
+                Assertions.assertEquals(TStatusCode.CANCELLED, worker.setNextCheckpoint(rejected).getStatusCode());
+                Mockito.verify(serving, Mockito.never()).releaseMemoryForCheckpoint();
+                worker.runAfterCatalogReady();
+                Mockito.verify(serving).releaseMemoryForCheckpoint();
+                Assertions.assertTrue(worker.isIdle());
+            }
+            Assertions.assertEquals(TStatusCode.OK, worker.setNextCheckpoint(task().setTaskId(2)).getStatusCode());
+            Assertions.assertEquals(new TCheckpointProgress(5, 2, TCheckpointStage.QUEUED, 0), worker.getProgress());
             Assertions.assertEquals(TStatusCode.CANCELLED, worker.setNextCheckpoint(task()).getStatusCode());
             Mockito.when(serving.isMaster()).thenReturn(true);
             Assertions.assertThrows(IOException.class, () -> BDBHA.checkCheckpointEpoch(serving, 5, "leader"));
@@ -233,10 +245,51 @@ class CheckpointOffloadTest {
         TDeserializer deserializer = new TDeserializer();
         deserializer.deserialize(decoded, serializer.serialize(ping));
         Assertions.assertFalse(decoded.isSetHeapUsedPercent());
+        Assertions.assertFalse(decoded.isSetCheckpointProgress());
+        ping.setCheckpointProgress(new TCheckpointProgress(5, 1, TCheckpointStage.REPLAYING, 120));
         ping.setHeapUsedPercent(42.5);
         deserializer.deserialize(decoded, serializer.serialize(ping));
         Assertions.assertEquals(ping.getHeapUsedPercent(), decoded.getHeapUsedPercent());
         Assertions.assertEquals(300, decoded.getReplayedJournalId());
+        Assertions.assertEquals(ping.getCheckpointProgress(), decoded.getCheckpointProgress());
+        Frontend peer = new Frontend(FrontendNodeType.FOLLOWER, "peer", "localhost", 10);
+        FrontendHbResponse live = heartbeat("peer", 30);
+        live.setCheckpointProgress(decoded.getCheckpointProgress());
+        peer.handleHbResponse(live, true);
+        Assertions.assertNull(peer.getCheckpointProgress());
+        peer.handleHbResponse(live, false);
+        Assertions.assertEquals(ping.getCheckpointProgress(), peer.getCheckpointProgress());
+        peer.handleHbResponse(heartbeat("peer", 30), false);
+        Assertions.assertNull(peer.getCheckpointProgress());
+    }
+
+    @Test
+    void progressTimeoutResetsOnStageOrAdvanceOnly() throws IOException {
+        CheckpointController.Attempt attempt = new CheckpointController.Attempt(task());
+        long timeout = java.util.concurrent.TimeUnit.SECONDS.toNanos(Config.checkpoint_offload_progress_timeout_seconds);
+        TCheckpointProgress load = new TCheckpointProgress(5, 1, TCheckpointStage.LOADING, 100);
+        attempt.checkProgress(load, 0);
+        attempt.checkProgress(load, timeout - 1);
+        attempt.checkProgress(load.deepCopy().setPosition(200), timeout);
+        attempt.checkProgress(load, timeout * 2 - 1);
+        Assertions.assertThrows(IOException.class, () -> attempt.checkProgress(load, timeout * 2));
+        TCheckpointProgress save = new TCheckpointProgress(5, 1, TCheckpointStage.SAVING, 0);
+        attempt.checkProgress(save, timeout * 2);
+        attempt.checkProgress(save, timeout * 3 - 1);
+        attempt.checkProgress(save.deepCopy().setStage(TCheckpointStage.POST_PROCESSING), timeout * 3);
+        attempt.checkProgress(save.deepCopy().setStage(TCheckpointStage.POST_PROCESSING), timeout * 5);
+    }
+
+    @Test
+    void lostTaskRequiresPersistentAbsenceAndMatchingEpoch() throws IOException {
+        CheckpointController.Attempt attempt = new CheckpointController.Attempt(task());
+        long grace = java.util.concurrent.TimeUnit.SECONDS.toNanos(3L * Config.heartbeat_interval_second);
+        TCheckpointProgress current = new TCheckpointProgress(5, 1, TCheckpointStage.QUEUED, 0);
+        attempt.checkProgress(null, 0);
+        attempt.checkProgress(current, grace - 1);
+        attempt.checkProgress(current.deepCopy().setEpoch(4), grace);
+        attempt.checkProgress(current.deepCopy().setTaskId(2), grace * 2 - 1);
+        Assertions.assertThrows(IOException.class, () -> attempt.checkProgress(null, grace * 2));
     }
 
     @Test
@@ -683,10 +736,20 @@ class CheckpointOffloadTest {
                     System.currentTimeMillis() + 60000, 1, FeConstants.meta_version, "test");
             Assertions.assertEquals(TStatusCode.OK, worker.setNextCheckpoint(task).getStatusCode());
             Assertions.assertFalse(worker.isIdle());
-            worker.runAfterCatalogReady();
+            Mockito.doAnswer(call -> {
+                Assertions.assertEquals(TCheckpointStage.REPLAYING, worker.getProgress().stage);
+                java.util.function.BooleanSupplier stop = call.getArgument(1);
+                Assertions.assertTrue(stop.getAsBoolean());
+                return true;
+            }).when(copy).replayJournal(Mockito.eq(10L), Mockito.any());
+            try (MockedStatic<Checkpoint> stats = Mockito.mockStatic(Checkpoint.class)) {
+                stats.when(Checkpoint::getMemoryUsedPercent).thenReturn(69L, 75L, 85L);
+                worker.runAfterCatalogReady();
+            }
             worker.runAfterCatalogReady();
             Assertions.assertTrue(worker.isIdle());
             Assertions.assertTrue(Files.exists(dir.resolve("image.10")));
+            Assertions.assertNull(worker.getProgress());
             Mockito.verify(copy).replayJournal(Mockito.eq(10L), Mockito.any());
             Mockito.verify(checkpointer).finishCheckpoint(Mockito.argThat(r -> r.taskId == 1
                     && r.status.getStatusCode() == TStatusCode.OK && r.imageVersion == 10 && !r.isSetSha256()));

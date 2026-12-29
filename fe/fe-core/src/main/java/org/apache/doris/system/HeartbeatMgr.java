@@ -437,6 +437,7 @@ public class HeartbeatMgr extends MasterDaemon {
                             result.getRpcPort(), result.getArrowFlightSqlPort(), result.getReplayedJournalId(),
                             System.currentTimeMillis(), result.getVersion(), result.getLastStartupTime(),
                             FeDiskInfo.fromThrifts(result.getDiskInfos()), result.getProcessUUID());
+                    response.setCheckpointProgress(result.getCheckpointProgress());
                     response.setHeapUsedPercent(result.isSetHeapUsedPercent() ? result.getHeapUsedPercent() : 100);
                     return response;
                 } else {

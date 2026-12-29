@@ -2425,6 +2425,9 @@ public class FrontendServiceImpl implements FrontendService.Iface {
                 result.setMsg("success");
                 result.setReplayedJournalId(replayedJournalId);
                 result.setHeapUsedPercent(Checkpoint.getMemoryUsedPercent());
+                if (Env.getServingEnv().getCheckpointWorker() != null) {
+                    result.setCheckpointProgress(Env.getServingEnv().getCheckpointWorker().getProgress());
+                }
                 result.setQueryPort(Config.query_port);
                 result.setRpcPort(Config.rpc_port);
                 result.setArrowFlightSqlPort(Config.arrow_flight_sql_port);

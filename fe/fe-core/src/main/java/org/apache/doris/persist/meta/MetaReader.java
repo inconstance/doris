@@ -20,6 +20,7 @@ package org.apache.doris.persist.meta;
 import org.apache.doris.catalog.Env;
 import org.apache.doris.common.Config;
 import org.apache.doris.common.DdlException;
+import org.apache.doris.master.CheckpointWorker;
 
 import com.google.common.base.Preconditions;
 import org.apache.commons.io.IOUtils;
@@ -77,7 +78,8 @@ public class MetaReader {
         long checksum = 0;
         long footerIndex = imageFile.length()
                 - metaFooter.length - MetaFooter.FOOTER_LENGTH_SIZE - MetaMagicNumber.MAGIC_STR.length();
-        try (DataInputStream dis = new DataInputStream(new BufferedInputStream(new FileInputStream(imageFile)))) {
+        try (DataInputStream dis = new DataInputStream(new BufferedInputStream(
+                CheckpointWorker.trackRead(new FileInputStream(imageFile))))) {
             // 1. Skip image file header
             IOUtils.skipFully(dis, metaHeader.getEnd());
             // 2. Read meta header first

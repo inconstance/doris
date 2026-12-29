@@ -9,7 +9,7 @@ FE network. The existing FE RPC and HTTP transports do not add encryption here.
 
 1. The leader's existing Checkpoint daemon runs CheckpointController. It snapshots the
    finalized journal position. Candidates with no failures go first, followed by
-   older failures before newer ones. Ties use ascending heap usage from ping.
+   older failures before newer ones. Ties use ascending checkpoint memory usage from ping.
    Follower and observer have equal priority. The leader ranks last within a tie.
    Only explicit rejection allows another candidate. A lost start reply
    leaves the attempt waiting for its callback until the original deadline. A failed
@@ -46,7 +46,16 @@ FE network. The existing FE RPC and HTTP transports do not add encryption here.
 | checkpoint_offload_stop_heap_percent | 85 | Reject after loading if already at the limit, otherwise stop after a batch of 1024 records. Zero disables soft stops. |
 | metadata_checkpoint_memory_threshold | 70 | Admission only. Uses old generation usage, falling back to heap usage, like legacy checkpoint. |
 | checkpoint_offload_min_free_mb | 512 | Local free-space guard. |
-| checkpoint_offload_timeout_seconds | 600 | Deadline per attempt. |
+| checkpoint_offload_timeout_seconds | 86400 | Absolute deadline set when each attempt starts. |
+| checkpoint_offload_progress_timeout_seconds | 600 | Maximum time without measurable progress while awaiting completion. Zero disables this check. |
+
+Both timeouts are mutable. A successful live heartbeat reports only the active epoch,
+task ID, phase and position. Load, save, verification and hashing count bytes, replay
+reports the last applied journal ID. Post-processing has no work counter and uses
+the overall deadline. The controller reads local progress directly for leader fallback.
+An offline member or three heartbeat intervals without the matching task end the wait.
+The worker is not forcibly stopped and cannot accept another task until it finishes.
+Image download and distribution retain the existing HTTP socket timeout settings.
 
 A replica rejecting admission for memory pressure schedules recovery on its worker.
 The serving Env can evict cold tables before requesting GC at the configured consecutive
