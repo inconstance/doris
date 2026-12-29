@@ -139,12 +139,18 @@ class CheckpointOffloadTest {
     }
 
     @Test
-    void checkpointHeapLimits() throws Exception {
-        int soft = Config.checkpoint_offload_stop_heap_percent;
-        Assertions.assertFalse(CheckpointWorker.shouldStop(soft - 1));
-        Assertions.assertTrue(CheckpointWorker.shouldStop(soft));
-        CheckpointWorker.checkHeap(soft);
-        Assertions.assertThrows(IOException.class, () -> CheckpointWorker.checkHeap(Config.metadata_checkpoint_memory_threshold));
+    void checkpointMemoryAdmissionAndEarlyStop() {
+        Assertions.assertTrue(CheckpointWorker.canStart(70));
+        Assertions.assertFalse(CheckpointWorker.canStart(71));
+        Assertions.assertFalse(CheckpointWorker.shouldStop(75));
+        Assertions.assertTrue(CheckpointWorker.shouldStop(85));
+        int saved = Config.checkpoint_offload_stop_heap_percent;
+        try {
+            Config.checkpoint_offload_stop_heap_percent = 0;
+            Assertions.assertFalse(CheckpointWorker.shouldStop(98));
+        } finally {
+            Config.checkpoint_offload_stop_heap_percent = saved;
+        }
     }
 
     @Test

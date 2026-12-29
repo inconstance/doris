@@ -65,7 +65,8 @@ public final class CheckpointWorker extends MasterDaemon {
         Env env = Env.getServingEnv();
         try {
             validateRequest(env, task);
-            checkResources(env);
+            checkAdmission();
+            checkDiskSpace(env);
         } catch (IOException e) {
             LOG.warn("Rejected checkpoint {}: {}", task.taskId, e.getMessage());
             return new TStatus(TStatusCode.CANCELLED);
@@ -117,7 +118,8 @@ public final class CheckpointWorker extends MasterDaemon {
             throw new IllegalStateException("Wrong checkpoint thread");
         }
         checkEpochAndDeadline(env, task);
-        checkResources(env);
+        checkAdmission();
+        checkDiskSpace(env);
         Path dir = Paths.get(env.getImageDir());
         Storage storage = new Storage(env.getImageDir());
         if (storage.getClusterID() != task.clusterId) {
@@ -171,7 +173,7 @@ public final class CheckpointWorker extends MasterDaemon {
             long version = replayJournal(env, task, copy);
             copy.postProcessAfterMetadataReplayed(false);
             checkEpochAndDeadline(env, task);
-            checkResources(env);
+            checkDiskSpace(env);
             copy.saveImage(stage.resolve("image." + version).toFile(), version);
             return version;
         } finally {
@@ -181,28 +183,26 @@ public final class CheckpointWorker extends MasterDaemon {
 
     private long replayJournal(Env env, TStartCheckpointRequest task, Env copy) throws IOException {
         checkEpochAndDeadline(env, task);
-        checkHeap(heapUsedPercent());
+        if (shouldStop(Checkpoint.getMemoryUsedPercent())) {
+            throw new IOException("Checkpoint memory limit reached before replay");
+        }
         copy.replayJournal(task.target, () -> {
-            double used = heapUsedPercent();
             try {
                 checkEpochAndDeadline(env, task);
-                checkHeap(used);
             } catch (IOException e) {
                 throw new UncheckedIOException(e);
             }
-            return shouldStop(used);
+            return shouldStop(Checkpoint.getMemoryUsedPercent());
         });
         long version = copy.getReplayedJournalId();
         if (version <= task.base || version > task.target) {
             throw new IOException("Checkpoint did not advance the leader image");
         }
         checkEpochAndDeadline(env, task);
-        checkHeap(heapUsedPercent());
         return version;
     }
 
     private void verifyImage(Env env, Path dir, long version) throws Exception {
-        checkHeap(heapUsedPercent());
         try {
             VariableMgr.createDefaultSessionVariableForCkpt();
             Env verifier = Env.getCurrentEnv();
@@ -259,23 +259,21 @@ public final class CheckpointWorker extends MasterDaemon {
         }
     }
 
-    public static double heapUsedPercent() {
-        Runtime runtime = Runtime.getRuntime();
-        return 100.0 * (runtime.totalMemory() - runtime.freeMemory()) / runtime.maxMemory();
+    private void checkAdmission() throws IOException {
+        if (!canStart(Checkpoint.getMemoryUsedPercent())) {
+            throw new IOException("Insufficient memory to start checkpoint");
+        }
     }
 
-    private void checkResources(Env env) throws IOException {
-        checkHeap(heapUsedPercent());
+    private void checkDiskSpace(Env env) throws IOException {
         long available = Paths.get(env.getImageDir()).toFile().getUsableSpace();
         if (available <= Config.checkpoint_offload_min_free_mb * 1048576L) {
             throw new IOException("Insufficient checkpoint disk space");
         }
     }
 
-    static void checkHeap(double used) throws IOException {
-        if (used >= Config.metadata_checkpoint_memory_threshold) {
-            throw new IOException("Checkpoint heap limit reached");
-        }
+    static boolean canStart(long used) {
+        return used <= Config.metadata_checkpoint_memory_threshold || Config.force_do_metadata_checkpoint;
     }
 
     static boolean shouldStop(double used) {

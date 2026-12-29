@@ -97,7 +97,7 @@ import org.apache.doris.load.routineload.ErrorReason;
 import org.apache.doris.load.routineload.RoutineLoadJob;
 import org.apache.doris.load.routineload.RoutineLoadJob.JobState;
 import org.apache.doris.load.routineload.RoutineLoadManager;
-import org.apache.doris.master.CheckpointWorker;
+import org.apache.doris.master.Checkpoint;
 import org.apache.doris.master.MasterImpl;
 import org.apache.doris.meta.MetaContext;
 import org.apache.doris.mysql.privilege.AccessControllerManager;
@@ -2424,7 +2424,7 @@ public class FrontendServiceImpl implements FrontendService.Iface {
                 long replayedJournalId = Env.getCurrentEnv().getReplayedJournalId();
                 result.setMsg("success");
                 result.setReplayedJournalId(replayedJournalId);
-                result.setHeapUsedPercent(CheckpointWorker.heapUsedPercent());
+                result.setHeapUsedPercent(Checkpoint.getMemoryUsedPercent());
                 result.setQueryPort(Config.query_port);
                 result.setRpcPort(Config.rpc_port);
                 result.setArrowFlightSqlPort(Config.arrow_flight_sql_port);

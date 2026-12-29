@@ -405,7 +405,7 @@ public class Checkpoint extends MasterDaemon {
      * If old mem pool does not found(It probably should not happen), use heap mem usage instead.
      * heap mem is slightly larger than old mem pool usage.
      */
-    private long getMemoryUsedPercent() {
+    public static long getMemoryUsedPercent() {
         JvmService jvmService = new JvmService();
         JvmStats jvmStats = jvmService.stats();
         Iterator<MemoryPool> memIter = jvmStats.getMem().iterator();
@@ -417,7 +417,7 @@ public class Checkpoint extends MasterDaemon {
                 break;
             }
         }
-        if (oldMemPool != null) {
+        if (oldMemPool != null && oldMemPool.getMax().getBytes() > 0) {
             long used = oldMemPool.getUsed().getBytes();
             long max = oldMemPool.getMax().getBytes();
             return used * 100 / max;

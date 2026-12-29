@@ -43,8 +43,8 @@ FE network. The existing FE RPC and HTTP transports do not add encryption here.
 
 | Setting | Default | Effect |
 | --- | ---: | --- |
-| checkpoint_offload_stop_heap_percent | 55 | Stop after a complete batch of 1024 records. Zero disables soft stops. |
-| metadata_checkpoint_memory_threshold | existing FE setting | Abort above or at the hard heap threshold. |
+| checkpoint_offload_stop_heap_percent | 85 | Reject after loading if already at the limit, otherwise stop after a batch of 1024 records. Zero disables soft stops. |
+| metadata_checkpoint_memory_threshold | 70 | Admission only. Uses old generation usage, falling back to heap usage, like legacy checkpoint. |
 | checkpoint_offload_min_free_mb | 512 | Local free-space guard. |
 | checkpoint_offload_timeout_seconds | 600 | Deadline per attempt. |
 

@@ -3289,9 +3289,9 @@ public class Config extends ConfigBase {
     @ConfField
     public static int checkpoint_offload_min_free_mb = 512;
 
-    // Soft limit. Keep headroom below the normal hard limit for save and reload.
+    // Stop replay after a batch at this usage. Zero disables early stopping.
     @ConfField
-    public static int checkpoint_offload_stop_heap_percent = 55;
+    public static int checkpoint_offload_stop_heap_percent = 85;
 
     @ConfField(description = {
         "存放 hadoop conf 配置文件的默认目录。",
