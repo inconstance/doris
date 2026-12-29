@@ -24,7 +24,7 @@ FE network. The existing FE RPC and HTTP transports do not add encryption here.
    header and footer structure, force the file, recheck authority and base, rename
    atomically and force the directory. Only the generating worker deserializes the image.
    A node already at that version need not reproduce identical bytes.
-   Offload transfers verify SHA-256 while writing, with a 30 MiB/s read limit.
+   Offload transfers verify SHA-256 while writing, using the same copy and rate policy as regular image downloads.
    The signed /put request binds the leader, recipient, epoch, version and digest.
 5. Every round, /put confirms the requested version in the Doris response body.
    A peer can install up to the local JE target of its active replay even while

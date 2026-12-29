@@ -34,7 +34,6 @@ import org.apache.commons.codec.binary.Hex;
 import org.apache.commons.codec.digest.DigestUtils;
 import org.apache.commons.codec.digest.HmacAlgorithms;
 import org.apache.commons.codec.digest.HmacUtils;
-import org.apache.commons.io.input.ThrottledInputStream;
 import org.apache.commons.lang3.StringUtils;
 import org.apache.logging.log4j.LogManager;
 import org.apache.logging.log4j.Logger;
@@ -323,15 +322,10 @@ public class MetaHelper {
     private static void downloadVerifiedImage(HttpURLConnection conn, OutputStream out, long size,
             String expectedDigest) throws IOException {
         MessageDigest digest = DigestUtils.getSha256Digest();
-        try (InputStream in = conn.getInputStream()) {
-            ThrottledInputStream.Builder throttle = ThrottledInputStream.builder();
-            throttle.setInputStream(in);
-            throttle.setMaxBytesPerSecond(CHECKPOINT_LIMIT_BYTES);
-            try (DigestInputStream stream = new DigestInputStream(throttle.get(), digest)) {
-                long bytes = IOUtils.copyBytes(stream, out, BUFFER_BYTES, 0, false);
-                if (bytes != size || !expectedDigest.equals(Hex.encodeHexString(digest.digest()))) {
-                    throw new IOException("Checkpoint length or SHA-256 mismatch");
-                }
+        try (DigestInputStream stream = new DigestInputStream(conn.getInputStream(), digest)) {
+            long bytes = IOUtils.copyBytes(stream, out, BUFFER_BYTES, CHECKPOINT_LIMIT_BYTES, false);
+            if (bytes != size || !expectedDigest.equals(Hex.encodeHexString(digest.digest()))) {
+                throw new IOException("Checkpoint length or SHA-256 mismatch");
             }
         }
     }
