@@ -1101,6 +1101,7 @@ public class Env {
 
     private synchronized void startCheckpointWorker() {
         if (checkpointWorker == null && Config.enable_checkpoint_offload && Config.isNotCloudMode()) {
+            MetaHelper.cleanStaleCheckpointDirectories(getImageDir());
             CheckpointWorker worker = new CheckpointWorker();
             checkpointThreadId = worker.getId();
             worker.start();

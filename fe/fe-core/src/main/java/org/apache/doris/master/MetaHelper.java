@@ -49,10 +49,12 @@ import java.io.InputStreamReader;
 import java.io.OutputStream;
 import java.net.HttpURLConnection;
 import java.nio.file.Files;
+import java.nio.file.LinkOption;
 import java.nio.file.Path;
 import java.nio.file.Paths;
 import java.security.DigestInputStream;
 import java.security.MessageDigest;
+import java.util.Arrays;
 import java.util.Map;
 
 public class MetaHelper {
@@ -246,6 +248,35 @@ public class MetaHelper {
 
     static String imageEndpoint(Frontend fe) {
         return "http://" + NetUtils.getHostPortInAccessibleFormat(fe.getHost(), Config.http_port);
+    }
+
+    // Run once before publishing the worker, when no image creation or download can be active.
+    public static void cleanStaleCheckpointDirectories(String imageDir) {
+        File[] dirs = new File(imageDir).listFiles((parent, name) -> name.matches("(checkpoint|download)-[0-9]+"));
+        if (dirs == null) {
+            LOG.warn("Cannot list checkpoint directories in {}", imageDir);
+            return;
+        }
+        for (File dir : dirs) {
+            if (!Files.isDirectory(dir.toPath(), LinkOption.NOFOLLOW_LINKS)) {
+                continue;
+            }
+            File[] files = dir.listFiles();
+            if (files == null || !Arrays.stream(files).allMatch(file ->
+                    Files.isRegularFile(file.toPath(), LinkOption.NOFOLLOW_LINKS)
+                            && file.getName().matches("VERSION|image\\.[0-9]+"))) {
+                LOG.warn("Skipping unrecognized checkpoint directory {}", dir);
+                continue;
+            }
+            try {
+                for (File file : files) {
+                    Files.deleteIfExists(file.toPath());
+                }
+                Files.deleteIfExists(dir.toPath());
+            } catch (IOException e) {
+                LOG.warn("Cannot remove stale checkpoint directory {}", dir, e);
+            }
+        }
     }
 
     public static boolean downloadImage(Env env, Frontend source, long version, String sha256,

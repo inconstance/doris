@@ -656,8 +656,41 @@ class CheckpointOffloadTest {
     }
 
     @Test
-    void startupPreservesWorkerIdentityAndSkipsCloud() throws Exception {
+    void removesOnlyStaleCheckpointFiles(@TempDir Path dir) throws IOException {
+        Path stage = Files.createTempDirectory(dir, "checkpoint-");
+        Files.createFile(stage.resolve("VERSION"));
+        Files.createFile(stage.resolve("image.42"));
+        Path download = Files.createTempDirectory(dir, "download-");
+        Files.createFile(download.resolve("image.43"));
+        Path empty = Files.createTempDirectory(dir, "checkpoint-");
+        Path image = Files.createFile(dir.resolve("image.41"));
+        Path backup = Files.createDirectory(dir.resolve("checkpoint-backup"));
+        Path saved = Files.createFile(backup.resolve("image.40"));
+        Path unknown = Files.createDirectory(dir.resolve("checkpoint-789"));
+        Files.createFile(unknown.resolve("notes"));
+        Path version = Files.createFile(unknown.resolve("VERSION"));
+        Path link = Files.createSymbolicLink(dir.resolve("download-123"), backup);
+        Path nested = Files.createDirectory(dir.resolve("checkpoint-456"));
+        Path linkedImage = Files.createSymbolicLink(nested.resolve("image.42"), image);
+
+        MetaHelper.cleanStaleCheckpointDirectories(dir.toString());
+
+        Assertions.assertFalse(Files.exists(stage));
+        Assertions.assertFalse(Files.exists(download));
+        Assertions.assertFalse(Files.exists(empty));
+        Assertions.assertTrue(Files.exists(image));
+        Assertions.assertTrue(Files.exists(saved));
+        Assertions.assertTrue(Files.exists(version));
+        Assertions.assertTrue(Files.isSymbolicLink(link));
+        Assertions.assertTrue(Files.isSymbolicLink(linkedImage));
+    }
+
+    @Test
+    void startupPreservesWorkerIdentityAndSkipsCloud(@TempDir Path dir) throws Exception {
+        Path stale = Files.createDirectory(dir.resolve("checkpoint-123"));
+        Files.createFile(stale.resolve("VERSION"));
         Env env = Mockito.mock(Env.class, Mockito.CALLS_REAL_METHODS);
+        Mockito.doReturn(dir.toString()).when(env).getImageDir();
         boolean enabled = Config.enable_checkpoint_offload;
         String deployMode = Config.deploy_mode;
         String cloudId = Config.cloud_unique_id;
@@ -675,12 +708,16 @@ class CheckpointOffloadTest {
             Config.deploy_mode = "cloud";
             Deencapsulation.invoke(env, "startCheckpointWorker");
             Assertions.assertNull(env.getCheckpointWorker());
+            Assertions.assertTrue(Files.exists(stale));
             Config.deploy_mode = "local";
             Deencapsulation.invoke(env, "startCheckpointWorker");
+            Assertions.assertFalse(Files.exists(stale));
+            Path active = Files.createDirectory(dir.resolve("checkpoint-456"));
             CheckpointWorker original = env.getCheckpointWorker();
             Deencapsulation.setField(env, "feType", FrontendNodeType.MASTER);
             Deencapsulation.invoke(env, "startCheckpointWorker");
             Assertions.assertSame(original, env.getCheckpointWorker());
+            Assertions.assertTrue(Files.exists(active));
             Assertions.assertEquals(1, workers.constructed().size());
             Mockito.verify(original).start();
             long id = workerId.getLong(null);

@@ -67,6 +67,11 @@ A single large record, image serialization or reload can exhaust memory between 
 Deadlines are cooperative. An interrupted transfer can leave a valid newer image on the worker.
 There is no automatic fallback from corrupt images. An unavailable peer can cause journal growth.
 
+Reserve `checkpoint-<digits>` and `download-<digits>` under the image directory for offload.
+Before starting the worker, each FE removes abandoned directories matching these names
+if empty or containing only regular `VERSION` and `image.<digits>` files. Cleanup skips
+links and unexpected contents. Role changes do not repeat this scan.
+
 ## Source references and tests
 
 The control flow follows StarRocks PR 52103 and its task handoff and timeout fixes in
