@@ -3289,12 +3289,12 @@ public class Config extends ConfigBase {
     @ConfField(mutable = true)
     public static int checkpoint_offload_progress_timeout_seconds = 600;
 
-    @ConfField
-    public static int checkpoint_offload_min_free_mb = 512;
+    @ConfField(mutable = true)
+    public static volatile int checkpoint_offload_min_free_mb = 512;
 
     // Stop replay after a batch at this usage. Zero disables early stopping.
-    @ConfField
-    public static int checkpoint_offload_stop_heap_percent = 85;
+    @ConfField(mutable = true)
+    public static volatile int checkpoint_offload_stop_heap_percent = 85;
 
     @ConfField(description = {
         "存放 hadoop conf 配置文件的默认目录。",

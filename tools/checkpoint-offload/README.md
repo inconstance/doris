@@ -49,7 +49,11 @@ FE network. The existing FE RPC and HTTP transports do not add encryption here.
 | checkpoint_offload_timeout_seconds | 86400 | Absolute deadline set when each attempt starts. |
 | checkpoint_offload_progress_timeout_seconds | 600 | Maximum time without measurable progress while awaiting completion. Zero disables this check. |
 
-Both timeouts are mutable. A successful live heartbeat reports only the active epoch,
+All four `checkpoint_offload_*` settings are mutable. The worker reads the stop threshold before replay and every 1024 entries.
+The free-space reserve applies at the next disk check, including before saving or receiving an image.
+Update each participating FE. Only `enable_checkpoint_offload` requires a restart.
+
+A successful live heartbeat reports only the active epoch,
 task ID, phase and position. Load, save, verification and hashing count bytes, replay
 reports the last applied journal ID. Post-processing has no work counter and uses
 the overall deadline. The controller reads local progress directly for leader fallback.

@@ -20,6 +20,7 @@ package org.apache.doris.master;
 import org.apache.doris.catalog.Env;
 import org.apache.doris.common.ClientPool;
 import org.apache.doris.common.Config;
+import org.apache.doris.common.ConfigBase;
 import org.apache.doris.common.FeConstants;
 import org.apache.doris.common.GenericPool;
 import org.apache.doris.common.Pair;
@@ -138,6 +139,16 @@ class CheckpointOffloadTest {
         TFinishCheckpointRequest finish = new TFinishCheckpointRequest();
         decoder.deserialize(finish, serializer.serialize(result(250)));
         Assertions.assertEquals(result(250), finish);
+    }
+
+    @Test
+    void onlyOffloadEnablementRequiresRestart() throws NoSuchFieldException {
+        Assertions.assertFalse(Config.class.getField("enable_checkpoint_offload")
+                .getAnnotation(ConfigBase.ConfField.class).mutable());
+        for (String name : Arrays.asList("checkpoint_offload_min_free_mb", "checkpoint_offload_stop_heap_percent",
+                "checkpoint_offload_timeout_seconds", "checkpoint_offload_progress_timeout_seconds")) {
+            Assertions.assertTrue(Config.class.getField(name).getAnnotation(ConfigBase.ConfField.class).mutable(), name);
+        }
     }
 
     @Test
