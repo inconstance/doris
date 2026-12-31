@@ -41,6 +41,7 @@ import org.apache.doris.persist.OperationType;
 import org.apache.doris.persist.Storage;
 import org.apache.doris.persist.meta.MetaFooter;
 import org.apache.doris.persist.meta.MetaHeader;
+import org.apache.doris.persist.meta.MetaReader;
 import org.apache.doris.qe.VariableMgr;
 import org.apache.doris.service.FrontendServiceImpl;
 import org.apache.doris.system.Frontend;
@@ -64,6 +65,7 @@ import com.sleepycat.je.EnvironmentConfig;
 import jakarta.servlet.http.HttpServletRequest;
 import jakarta.servlet.http.HttpServletResponse;
 import org.apache.commons.codec.digest.DigestUtils;
+import org.apache.commons.io.FileUtils;
 import org.apache.thrift.TDeserializer;
 import org.apache.thrift.TSerializer;
 import org.junit.jupiter.api.Assertions;
@@ -75,9 +77,11 @@ import org.mockito.Mockito;
 import org.springframework.http.ResponseEntity;
 
 import java.io.ByteArrayInputStream;
+import java.io.ByteArrayOutputStream;
 import java.io.DataOutputStream;
 import java.io.File;
 import java.io.IOException;
+import java.io.OutputStream;
 import java.lang.reflect.Field;
 import java.net.HttpURLConnection;
 import java.nio.channels.FileChannel;
@@ -90,6 +94,8 @@ import java.util.Arrays;
 import java.util.Collections;
 import java.util.List;
 import java.util.concurrent.ConcurrentHashMap;
+import java.util.concurrent.FutureTask;
+import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicLong;
 import java.util.concurrent.locks.ReentrantReadWriteLock;
 
@@ -202,6 +208,12 @@ class CheckpointOffloadTest {
             BDBHA.checkCheckpointEpoch(serving, 5, "leader");
             Assertions.assertThrows(IOException.class, () -> BDBHA.checkCheckpointEpoch(serving, 4, "leader"));
             CheckpointWorker worker = new CheckpointWorker();
+            Assertions.assertEquals(TStatusCode.CANCELLED,
+                    worker.setNextCheckpoint(task().setLeader(null)).getStatusCode());
+            Assertions.assertEquals(TStatusCode.CANCELLED,
+                    worker.setNextCheckpoint(task().setLeader("")).getStatusCode());
+            Assertions.assertEquals(TStatusCode.CANCELLED,
+                    worker.setNextCheckpoint(task().setWorker(null)).getStatusCode());
             try (MockedStatic<Checkpoint> stats = Mockito.mockStatic(Checkpoint.class)) {
                 stats.when(Checkpoint::getMemoryUsedPercent).thenReturn(80L);
                 TStartCheckpointRequest rejected = task();
@@ -420,6 +432,72 @@ class CheckpointOffloadTest {
             out.writeLong(10);
         }
         MetaFooter.write(file.toFile(), Collections.emptyList(), 0);
+    }
+
+    @Test
+    void workerTracksImageIoAndResetsPositionBetweenStages(@TempDir Path dir) throws Exception {
+        Path image = dir.resolve("image.10");
+        writeImage(image);
+        ByteArrayInputStream input = new ByteArrayInputStream(new byte[1]);
+        ByteArrayOutputStream output = new ByteArrayOutputStream();
+        Assertions.assertSame(input, CheckpointWorker.trackRead(input));
+        Assertions.assertSame(output, CheckpointWorker.trackWrite(output));
+
+        CheckpointWorker worker = new CheckpointWorker();
+        FutureTask<Void> probe = new FutureTask<>(() -> {
+            Deencapsulation.invoke(worker, "setStage", TCheckpointStage.LOADING);
+            MetaReader.read(image.toFile(), Mockito.mock(Env.class));
+            Assertions.assertEquals(Files.size(image), worker.getProgress().position);
+
+            Deencapsulation.invoke(worker, "setStage", TCheckpointStage.SAVING);
+            Assertions.assertEquals(0, worker.getProgress().position);
+            try (OutputStream out = CheckpointWorker.trackWrite(output)) {
+                out.write(new byte[13]);
+                Assertions.assertEquals(13, worker.getProgress().position);
+                out.write(1);
+                Assertions.assertEquals(14, worker.getProgress().position);
+            }
+            return null;
+        });
+        // Run on the real worker thread before the daemon waits for a live catalog.
+        worker.setMetaContext(new MetaContext() {
+            @Override
+            public void setThreadLocalInfo() {
+                super.setThreadLocalInfo();
+                worker.exit();
+                probe.run();
+            }
+        });
+        worker.start();
+        probe.get(10, TimeUnit.SECONDS);
+    }
+
+    @Test
+    void cleanupFailurePreservesDownloadOutcome(@TempDir Path dir) throws Exception {
+        Path source = dir.resolve("source");
+        writeImage(source);
+        byte[] bytes = Files.readAllBytes(source);
+        String digest = DigestUtils.sha256Hex(bytes);
+        Env env = Mockito.mock(Env.class);
+        Mockito.when(env.getImageDir()).thenReturn(dir.toString());
+        Frontend peer = new Frontend(FrontendNodeType.OBSERVER, "peer", "localhost", 10);
+        HttpURLConnection conn = Mockito.mock(HttpURLConnection.class);
+        Mockito.when(conn.getHeaderField(MetaHelper.X_IMAGE_SIZE)).thenReturn(String.valueOf(bytes.length));
+        Mockito.when(conn.getInputStream()).thenAnswer(call -> new ByteArrayInputStream(bytes));
+        try (MockedStatic<HttpURLUtil> http = Mockito.mockStatic(HttpURLUtil.class);
+                MockedStatic<FileUtils> files = Mockito.mockStatic(FileUtils.class)) {
+            http.when(() -> HttpURLUtil.getConnectionWithNodeIdent(Mockito.anyString())).thenReturn(conn);
+            files.when(() -> FileUtils.deleteDirectory(Mockito.any(File.class)))
+                    .thenThrow(new IOException("cleanup"));
+            IOException rejected = new IOException("rejected publication");
+            Assertions.assertSame(rejected, Assertions.assertThrows(IOException.class,
+                    () -> MetaHelper.downloadImage(env, peer, 10, digest, () -> {
+                        throw rejected;
+                    })));
+            Assertions.assertTrue(MetaHelper.downloadImage(env, peer, 10, digest, () -> {}));
+            Assertions.assertArrayEquals(bytes, Files.readAllBytes(dir.resolve("image.10")));
+            files.verify(() -> FileUtils.deleteDirectory(Mockito.any(File.class)), Mockito.times(2));
+        }
     }
 
     @Test
@@ -790,7 +868,10 @@ class CheckpointOffloadTest {
                 Assertions.assertTrue(stop.getAsBoolean());
                 return true;
             }).when(copy).replayJournal(Mockito.eq(10L), Mockito.any());
-            try (MockedStatic<Checkpoint> stats = Mockito.mockStatic(Checkpoint.class)) {
+            try (MockedStatic<Checkpoint> stats = Mockito.mockStatic(Checkpoint.class);
+                    MockedStatic<FileUtils> files = Mockito.mockStatic(FileUtils.class)) {
+                files.when(() -> FileUtils.deleteDirectory(Mockito.any(File.class)))
+                        .thenThrow(new IOException("cleanup"));
                 stats.when(Checkpoint::getMemoryUsedPercent).thenReturn(69L, 75L, 85L);
                 worker.runAfterCatalogReady();
             }

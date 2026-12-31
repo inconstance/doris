@@ -34,7 +34,7 @@ import org.apache.doris.thrift.TStartCheckpointRequest;
 import org.apache.doris.thrift.TStatus;
 import org.apache.doris.thrift.TStatusCode;
 
-import org.apache.commons.io.FileUtils;
+import com.google.common.base.Strings;
 import org.apache.commons.io.input.CountingInputStream;
 import org.apache.commons.io.output.CountingOutputStream;
 import org.apache.logging.log4j.LogManager;
@@ -216,7 +216,7 @@ public final class CheckpointWorker extends MasterDaemon {
                     () -> checkEpochAndDeadline(env, task));
             return version;
         } finally {
-            FileUtils.deleteDirectory(stage.toFile());
+            MetaHelper.deleteTempDirectory(stage);
         }
     }
 
@@ -298,9 +298,9 @@ public final class CheckpointWorker extends MasterDaemon {
     }
 
     private void validateRequest(Env env, TStartCheckpointRequest task) throws IOException {
-        if (!env.getNodeName().equals(task.worker) || task.clusterId != env.getClusterId()
-                || task.metaVersion != FeConstants.meta_version || task.taskId <= 0
-                || task.base < 0 || task.target <= task.base) {
+        if (Strings.isNullOrEmpty(task.leader) || !env.getNodeName().equals(task.worker)
+                || task.clusterId != env.getClusterId() || task.metaVersion != FeConstants.meta_version
+                || task.taskId <= 0 || task.base < 0 || task.target <= task.base) {
             throw new IOException("Invalid checkpoint request");
         }
         checkEpochAndDeadline(env, task);
@@ -352,7 +352,7 @@ public final class CheckpointWorker extends MasterDaemon {
         return used <= Config.metadata_checkpoint_memory_threshold || Config.force_do_metadata_checkpoint;
     }
 
-    static boolean shouldStop(double used) {
+    static boolean shouldStop(long used) {
         int limit = Config.checkpoint_offload_stop_heap_percent;
         return limit > 0 && used >= limit;
     }

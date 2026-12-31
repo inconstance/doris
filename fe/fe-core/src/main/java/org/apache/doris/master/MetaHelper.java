@@ -34,6 +34,7 @@ import org.apache.commons.codec.binary.Hex;
 import org.apache.commons.codec.digest.DigestUtils;
 import org.apache.commons.codec.digest.HmacAlgorithms;
 import org.apache.commons.codec.digest.HmacUtils;
+import org.apache.commons.io.FileUtils;
 import org.apache.commons.lang3.StringUtils;
 import org.apache.logging.log4j.LogManager;
 import org.apache.logging.log4j.Logger;
@@ -296,8 +297,15 @@ public class MetaHelper {
             Storage.publishImage(file, version, base, guard);
             return true;
         } finally {
-            Files.deleteIfExists(file);
-            Files.deleteIfExists(temp);
+            deleteTempDirectory(temp);
+        }
+    }
+
+    static void deleteTempDirectory(Path dir) {
+        try {
+            FileUtils.deleteDirectory(dir.toFile());
+        } catch (IOException e) {
+            LOG.warn("Failed to delete checkpoint temporary directory {}", dir, e);
         }
     }
 
@@ -309,7 +317,7 @@ public class MetaHelper {
             conn.setInstanceFollowRedirects(false);
             long replayed = conn.getHeaderFieldLong("id", -1);
             if (conn.getResponseCode() != 200 || replayed < 0) {
-                throw new IOException("Peer has no confirmed checkpoint progress");
+                throw new IOException("Failed to get replayed journal ID from " + peer.getNodeName());
             }
             return replayed;
         } finally {

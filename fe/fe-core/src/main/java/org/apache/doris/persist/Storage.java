@@ -336,6 +336,7 @@ public class Storage {
                 throw new IOException("Unexpected checkpoint header for " + version);
             }
         }
+        // Only parse the footer here. The worker verifies the logical checksum when reloading the image.
         MetaFooter.read(file.toFile());
         try (FileChannel channel = FileChannel.open(file, StandardOpenOption.WRITE)) {
             channel.force(true);
